@@ -49,7 +49,7 @@ done
 
 printf '\nCLI basics\n'
 HOME="$TMP/home" "$SIPHON" --version > "$TMP/version.txt" 2>&1 || true
-check_contains "--version" "siphon 3.1.0" "$(cat "$TMP/version.txt")"
+check_contains "--version" "siphon 3.2.0" "$(cat "$TMP/version.txt")"
 
 HOME="$TMP/home" "$SIPHON" --help > "$TMP/help.txt" 2>&1 || true
 check_contains "--help usage" "MODO INTERACTIVO" "$(cat "$TMP/help.txt")"
@@ -58,6 +58,20 @@ check_contains "--help batch" "--batch" "$(cat "$TMP/help.txt")"
 HOME="$TMP/home" "$SIPHON" --show-config > "$TMP/config.txt" 2>&1 || true
 check_contains "--show-config dest" "dest" "$(cat "$TMP/config.txt")"
 check_contains "--show-config yt-dlp" "yt-dlp" "$(cat "$TMP/config.txt")"
+
+printf '\nURL detection\n'
+HOME="$TMP/home" "$SIPHON" --print-urls \
+  "https://a.example/1 https://b.example/2" > "$TMP/urls-space.txt" 2>&1 || true
+check_eq "space separated -> 2 lines" "2" "$(grep -c . "$TMP/urls-space.txt")"
+check_contains "space separated first" "https://a.example/1" "$(cat "$TMP/urls-space.txt")"
+
+HOME="$TMP/home" "$SIPHON" --print-urls \
+  "https://a.example/1https://b.example/2" > "$TMP/urls-glued.txt" 2>&1 || true
+check_eq "glued -> 2 lines" "2" "$(grep -c . "$TMP/urls-glued.txt")"
+check_contains "glued second" "https://b.example/2" "$(cat "$TMP/urls-glued.txt")"
+
+HOME="$TMP/home" "$SIPHON" --print-urls "no links here" > "$TMP/urls-none.txt" 2>&1 || true
+check_eq "no links -> empty" "0" "$(grep -c . "$TMP/urls-none.txt" || true)"
 
 printf '\nConfig\n'
 mkdir -p "$TMP/home"

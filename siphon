@@ -14,7 +14,7 @@ set -u -o pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-VERSION="3.1.0"
+VERSION="3.2.0"
 PROJECT_URL="https://github.com/storm2801/siphon"
 RAW_BASE="https://raw.githubusercontent.com/storm2801/siphon/main"
 
@@ -58,6 +58,7 @@ ASSETS_DIR="$STATE_DIR/runs"
 ASSUME_YES=0
 BATCH_MODE=0
 DRY_RUN=0
+PRINT_URLS=""
 
 META_KIND=""
 META_TITLE=""
@@ -428,6 +429,17 @@ valid_url() {
   return 0
 }
 
+# Extract every URL from arbitrary pasted text.
+# Handles space-separated links and links glued together without separators.
+split_urls() {
+  printf '%s\n' "$1" \
+    | awk '{ gsub(/https?:\/\//, "\n&", $0); print }' \
+    | tr -d '\r' \
+    | sed "s/^[[:space:]\"'<>]*//; s/[[:space:]\"'<>]*$//" \
+    | sed 's/[,;]$//' \
+    | grep -E '^https?://' || true
+}
+
 # ----------------------------------------------------------------------- deps --
 acquire_lock() {
   [ "${SIPHON_NO_LOCK:-0}" = "1" ] && return 0
@@ -722,9 +734,9 @@ confirm() {
 }
 
 ask_url() {
-  local url clip
+  local url clip list count
   while :; do
-    printf '\n  %sPega la URL:%s %s[Enter = portapapeles, q = salir]%s\n' \
+    printf '\n  %sPega una o varias URLs:%s %s[espacios o pegadas · Enter = portapapeles · q = salir]%s\n' \
       "$C_BOLD" "$C_RESET" "$C_GREY" "$C_RESET" >&2
     printf '    %s>%s ' "$C_BLUE" "$C_RESET" >&2
     if ! read -r url; then
@@ -739,21 +751,34 @@ ask_url() {
 
     if [ -z "$url" ]; then
       clip=$(read_clipboard 2>/dev/null | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-      if valid_url "$clip"; then
-        printf '    %s✓%s  Portapapeles: %s%s%s\n' \
-          "$C_GREEN" "$C_RESET" "$C_GREY" "$(trunc "$clip" 55)" "$C_RESET" >&2
-        printf '%s' "$clip"
+      list=$(split_urls "$clip")
+      if [ -n "$list" ]; then
+        count=$(printf '%s\n' "$list" | grep -c .)
+        if [ "$count" -gt 1 ]; then
+          printf '    %s✓%s  Portapapeles: %s URLs detectadas\n' \
+            "$C_GREEN" "$C_RESET" "$count" >&2
+        else
+          printf '    %s✓%s  Portapapeles: %s%s%s\n' \
+            "$C_GREEN" "$C_RESET" "$C_GREY" "$(trunc "$list" 55)" "$C_RESET" >&2
+        fi
+        printf '%s\n' "$list"
         return 0
       fi
       warn "No hay ninguna URL en el portapapeles."
       continue
     fi
 
-    if valid_url "$url"; then
-      printf '%s' "$url"
+    list=$(split_urls "$url")
+    if [ -n "$list" ]; then
+      count=$(printf '%s\n' "$list" | grep -c .)
+      if [ "$count" -gt 1 ]; then
+        printf '    %s✓%s  %s URLs detectadas\n' \
+          "$C_GREEN" "$C_RESET" "$count" >&2
+      fi
+      printf '%s\n' "$list"
       return 0
     fi
-    warn "URL no válida. Debe empezar por http:// o https:// y no tener espacios."
+    warn "URL no válida. Debe empezar por http:// o https://."
   done
 }
 
@@ -2119,8 +2144,9 @@ USO
   siphon --batch - < urls.txt
 
 MODO INTERACTIVO
-  siphon                    Pregunta URL y opciones
+  siphon                    Pregunta URL(s) y opciones
   siphon "URL"              Descarga esa URL (pregunta opciones)
+  siphon "URL1 URL2"        Varias URLs: separadas por espacios o pegadas
   siphon -y "URL"           Sin preguntas, valores por defecto
 
 OPCIONES
@@ -2142,6 +2168,7 @@ OPCIONES
   --extractor-args ARGS     Argumentos extra para yt-dlp
   --playlist-items RANGE    Solo esos elementos (ej. 1-10,15,20-)
   --dry-run                 Muestra el comando y no descarga
+  --print-urls TEXTO        Muestra las URLs detectadas en TEXTO y sale
   --doctor                  Diagnóstico del sistema
   --init                    Crea ~/.siphonrc de ejemplo
   --show-config             Muestra la configuración efectiva
@@ -2196,11 +2223,14 @@ interactive_main() {
   start_caffeinate
 
   while :; do
-    local url
-    url=$(ask_url) || break
-    process_url "$url" || true
-    echo
-    rule
+    local urls_text url
+    urls_text=$(ask_url) || break
+    while IFS= read -r url; do
+      [ -n "$url" ] || continue
+      process_url "$url" || true
+      echo
+      rule
+    done <<< "$urls_text"
   done
 
   echo
@@ -2305,6 +2335,11 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --print-urls)
+      need_value "$1" "${2:-}"
+      PRINT_URLS="$2"
+      shift 2
+      ;;
     --doctor) DOCTOR=1; shift ;;
     --init) INIT=1; shift ;;
     --show-config) SHOW_CONFIG=1; shift ;;
@@ -2321,6 +2356,26 @@ done
 load_config
 expand_tilde
 DEST="${DEST:-$HOME/Downloads}"
+
+# Accept links separated by spaces or glued together in a single argument.
+if [ "${#URLS[@]}" -gt 0 ]; then
+  URLS_EXPANDED=()
+  for _raw in "${URLS[@]}"; do
+    while IFS= read -r _u; do
+      [ -n "$_u" ] && URLS_EXPANDED+=("$_u")
+    done <<< "$(split_urls "$_raw")"
+  done
+  if [ "${#URLS_EXPANDED[@]}" -gt 0 ]; then
+    URLS=("${URLS_EXPANDED[@]}")
+  else
+    URLS=()
+  fi
+fi
+
+if [ -n "$PRINT_URLS" ]; then
+  split_urls "$PRINT_URLS"
+  exit 0
+fi
 
 if ! validate_config; then
   exit 2

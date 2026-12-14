@@ -10,7 +10,7 @@ A terminal downloader for macOS and Linux. Paste a link, pick what you want, and
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#requirements)
 [![Shell](https://img.shields.io/badge/shell-bash%203.2%2B-4EAA25.svg)](siphon)
 [![CI](https://github.com/storm2801/siphon/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/storm2801/siphon/actions/workflows/shellcheck.yml)
-[![Version](https://img.shields.io/badge/version-3.1.0-4D6BFE.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-3.2.0-4D6BFE.svg)](CHANGELOG.md)
 
 [Quick start](#quick-start) · [Heavy playlists](#heavy-playlists) · [Options](#options) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
@@ -96,6 +96,21 @@ siphon
 ```
 
 Paste a URL, choose video or audio, quality, and container. Press `q` at the URL prompt to exit. Press Enter with an empty prompt to use the URL in your clipboard.
+
+Several links at once — separated by spaces or glued together:
+
+```bash
+siphon "https://youtu.be/ID1 https://youtu.be/ID2"
+siphon "https://youtu.be/ID1https://youtu.be/ID2"
+```
+
+Siphon detects every link and downloads them one after another.
+
+Check how a pasted block is parsed:
+
+```bash
+siphon --print-urls "https://youtu.be/ID1 https://youtu.be/ID2"
+```
 
 One URL without prompts:
 

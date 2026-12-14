@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-14
+
+### Added
+
+- Multi-link input: paste several URLs separated by spaces or glued together
+  in one line. Siphon detects every link and downloads them one after another,
+  in both the interactive prompt and the command line.
+- `--print-urls TEXTO`: prints the URLs detected in a line of text and exits.
+  Useful to check how a pasted block is parsed.
+
+### Changed
+
+- The interactive prompt now accepts one or many links, including from the
+  clipboard.
+
 ## [3.1.0] - 2026-12-14
 
 ### Added
