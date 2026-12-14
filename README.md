@@ -172,21 +172,37 @@ Why it is safe to leave running:
 
 If the download stops for any reason, run the **same command again**. Completed videos are skipped and partial videos continue.
 
-### Cookies (YouTube bot check)
+### Cookies (YouTube bot check or 403)
 
-YouTube sometimes asks for sign-in with `Sign in to confirm you're not a bot`. Use cookies from a browser where you are logged in:
+YouTube sometimes asks for sign-in with `Sign in to confirm you're not a bot`, or rejects the media URL with `HTTP Error 403` even though metadata works. Both mean YouTube wants an authenticated session.
+
+The simplest fix is one command:
+
+```bash
+siphon --cookies-login
+```
+
+Siphon opens Chrome with a private profile, you sign in to YouTube once, and Siphon saves the session to `~/.local/state/siphon/cookies.txt` with mode `600`. Later runs reuse it automatically; no extra flag is needed.
+
+Why not `--cookies-from-browser chrome`: recent Chrome on macOS encrypts its cookie database with an app-bound key (`v11`) that yt-dlp cannot decrypt. `--cookies-login` asks Chrome over the DevTools protocol instead, so the encryption is irrelevant.
+
+If you prefer another browser, where the cookie database is readable:
 
 ```bash
 siphon --cookies-from-browser safari "URL"
-siphon --cookies-from-browser chrome  "URL"
+siphon --cookies-from-browser firefox "URL"
 ```
 
-Supported: `safari`, `chrome`, `chromium`, `firefox`, `edge`, `brave`, `opera`, `vivaldi`.
-
-Alternatively, export a Netscape `cookies.txt` and use:
+Or export a Netscape `cookies.txt` yourself:
 
 ```bash
 siphon --cookies ~/cookies.txt "URL"
+```
+
+Cookies expire. If the 403 returns, run `siphon --cookies-login` again. To delete the stored session:
+
+```bash
+siphon --forget-cookies
 ```
 
 ### Disk space
@@ -221,6 +237,8 @@ siphon --batch - < urls.txt
 | `--no-archive` | Disable the resume archive. |
 | `--cookies-from-browser BROWSER` | Read cookies from a browser. |
 | `--cookies FILE` | Read cookies from a Netscape file. |
+| `--cookies-login` | Open Chrome, save a YouTube session, reuse it later. |
+| `--forget-cookies` | Delete the saved session. |
 | `--limit-rate RATE` | Limit bandwidth, for example `5M`. |
 | `--extractor-args ARGS` | Extra yt-dlp extractor arguments. |
 | `--playlist-items RANGE` | Only those playlist entries, e.g. `1-10,15,20-`. |
@@ -234,7 +252,7 @@ siphon --batch - < urls.txt
 | `-h, --help` | Help. |
 | `-v, --version` | Version. |
 
-Environment variables: `SIPHON_DEST`, `SIPHON_MODE`, `SIPHON_QUALITY`, `SIPHON_CONTAINER`, `SIPHON_SUBS`, `SIPHON_AUDIO`, `SIPHON_ARCHIVE`, `SIPHON_COOKIES_FROM_BROWSER`, `SIPHON_COOKIES`, `SIPHON_RETRIES`, `SIPHON_CONCURRENT_FRAGMENTS`, `SIPHON_SLEEP_INTERVAL`, `SIPHON_MAX_SLEEP_INTERVAL`, `SIPHON_LIMIT_RATE`, `SIPHON_THROTTLED_RATE`, `SIPHON_EXTRACTOR_ARGS`, `SIPHON_DEBUG`, `SIPHON_FORCE`, `SIPHON_NO_LOCK`, `NO_COLOR`.
+Environment variables: `SIPHON_DEST`, `SIPHON_MODE`, `SIPHON_QUALITY`, `SIPHON_CONTAINER`, `SIPHON_SUBS`, `SIPHON_AUDIO`, `SIPHON_ARCHIVE`, `SIPHON_COOKIES_FROM_BROWSER`, `SIPHON_COOKIES`, `SIPHON_LOGIN_TIMEOUT`, `SIPHON_RETRIES`, `SIPHON_CONCURRENT_FRAGMENTS`, `SIPHON_SLEEP_INTERVAL`, `SIPHON_MAX_SLEEP_INTERVAL`, `SIPHON_LIMIT_RATE`, `SIPHON_THROTTLED_RATE`, `SIPHON_EXTRACTOR_ARGS`, `SIPHON_DEBUG`, `SIPHON_FORCE`, `SIPHON_NO_LOCK`, `NO_COLOR`.
 
 ---
 
@@ -283,6 +301,8 @@ siphon --show-config
 | `~/.local/state/siphon/downloads.log` | Download history (URL, file, timestamp). |
 | `~/.local/state/siphon/siphon.log` | Program events. |
 | `~/.local/state/siphon/lock/` | Temporary download lock. |
+| `~/.local/state/siphon/cookies.txt` | Saved YouTube session from `--cookies-login` (mode `600`). |
+| `~/.local/state/siphon/chrome-profile/` | Private Chrome profile used only by `--cookies-login` (mode `700`). |
 
 Sensitive files are created with owner-only permissions (`600` for logs, `700` for directories).
 
@@ -292,8 +312,8 @@ Sensitive files are created with owner-only permissions (`600` for logs, `700` f
 
 | Symptom | Fix |
 |---|---|
-| `Sign in to confirm you're not a bot` | `siphon --cookies-from-browser safari "URL"` (or `chrome`). |
-| `HTTP Error 403` | Update yt-dlp (`yt-dlp -U`) and use browser cookies. |
+| `Sign in to confirm you're not a bot` | `siphon --cookies-login` (one time), or `--cookies-from-browser safari "URL"`. |
+| `HTTP Error 403` | `siphon --cookies-login`. If it persists, change network or use a VPN: YouTube can flag CGNAT and VPN IP ranges. |
 | `HTTP Error 429` | Lower concurrency and increase sleep: `SIPHON_CONCURRENT_FRAGMENTS=1 SIPHON_SLEEP_INTERVAL=5 siphon ...` |
 | Download stops at 100% | ffmpeg is merging a long video; wait. A 2-hour video can take minutes to merge. |
 | `Requested format is not available` | Try `--quality 720` or `--quality best`. |

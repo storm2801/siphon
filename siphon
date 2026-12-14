@@ -14,7 +14,7 @@ set -u -o pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
-VERSION="3.0.0"
+VERSION="3.1.0"
 PROJECT_URL="https://github.com/storm2801/siphon"
 RAW_BASE="https://raw.githubusercontent.com/storm2801/siphon/main"
 
@@ -27,6 +27,8 @@ SUBS="${SIPHON_SUBS:-}"
 AUDIO_FMT="${SIPHON_AUDIO:-}"
 COOKIES_BROWSER="${SIPHON_COOKIES_FROM_BROWSER:-}"
 COOKIES_FILE="${SIPHON_COOKIES:-}"
+COOKIES_LOGIN=0
+FORGET_COOKIES=0
 ARCHIVE_OPT="${SIPHON_ARCHIVE:-auto}"
 RETRIES="${SIPHON_RETRIES:-15}"
 FRAGMENTS="${SIPHON_CONCURRENT_FRAGMENTS:-4}"
@@ -46,6 +48,8 @@ SINGLE_TPL="%(title).150B [%(id)s].%(ext)s"
 PLAYLIST_TPL="%(playlist_title|Lista)s/%(playlist_index)03d - %(title).150B [%(id)s].%(ext)s"
 
 STATE_DIR="${SIPHON_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/siphon}"
+COOKIES_STORE="$STATE_DIR/cookies.txt"
+LOGIN_PROFILE="$STATE_DIR/chrome-profile"
 LOG_FILE="$STATE_DIR/siphon.log"
 DL_LOG="$STATE_DIR/downloads.log"
 RUN_LOG=""
@@ -1122,6 +1126,11 @@ show_plan() {
   kv "Alcance" "$scope"
   kv "Modo" "$mode"
   kv "Detalle" "$detail"
+  if [ -n "${COOKIES_FILE:-}" ]; then
+    kv "Sesión" "cookies guardadas"
+  elif [ -n "${COOKIES_BROWSER:-}" ]; then
+    kv "Sesión" "cookies de $COOKIES_BROWSER"
+  fi
   local free_kb free_gb
   free_kb=$(disk_free_kb "$DEST")
   case "$free_kb" in
@@ -1149,18 +1158,24 @@ report_run_result() {
 
     local errtxt
     errtxt=$(printf '%s\n' "${RUN_ERRORS[@]}")
-    if grep -qiE 'sign in|not a bot|cookies' <<< "$errtxt"; then
+    if grep -qiE 'sign in|not a bot|cookies|Operation not permitted.*[Cc]ookies|cookies database' <<< "$errtxt"; then
       printf '\n  %sYouTube pide autenticación.%s Arreglo recomendado:\n' "$C_BOLD" "$C_RESET"
-      printf '      siphon --cookies-from-browser safari "URL"\n'
-      printf '      %s(safari, chrome, firefox, edge o brave)%s\n' "$C_GREY" "$C_RESET"
+      printf '      siphon --cookies-login\n'
+      printf '      %sabre Chrome, inicia sesión y Siphon guarda la sesión.%s\n' "$C_GREY" "$C_RESET"
+      if grep -qiE 'Operation not permitted.*[Cc]ookies|cookies.*Operation not permitted' <<< "$errtxt"; then
+        printf '      %so usa otra sesión del navegador:%s siphon --cookies-from-browser safari "URL"\n' "$C_GREY" "$C_RESET"
+      fi
     fi
     if grep -qiE 'HTTP Error 429|too many requests' <<< "$errtxt"; then
       printf '\n  %sYouTube está limitando las peticiones.%s Prueba:\n' "$C_BOLD" "$C_RESET"
       printf '      SIPHON_CONCURRENT_FRAGMENTS=1 SIPHON_SLEEP_INTERVAL=5 siphon ...\n'
     fi
     if grep -qiE 'HTTP Error 403|forbidden' <<< "$errtxt"; then
-      printf '\n  %sError 403.%s Actualiza yt-dlp y prueba cookies del navegador:\n' "$C_BOLD" "$C_RESET"
-      printf '      yt-dlp -U && siphon --cookies-from-browser safari "URL"\n'
+      printf '\n  %sError 403.%s YouTube rechazó el video a nivel de CDN.\n' "$C_BOLD" "$C_RESET"
+      printf '      1. Guarda una sesión de YouTube:  siphon --cookies-login\n'
+      printf '      2. Verifica yt-dlp:  siphon --doctor\n'
+      printf '      3. En redes CGNAT (Starlink, móvil) o VPN, YouTube puede bloquear la IP:\n'
+      printf '         %scambia de red o conecta una VPN.%s\n' "$C_GREY" "$C_RESET"
     fi
   fi
 
@@ -1532,6 +1547,280 @@ expand_tilde() {
   esac
 }
 
+# ------------------------------------------------------------- cookie login --
+# Chrome on recent macOS encrypts cookies with v11 (app-bound key), which
+# yt-dlp cannot decrypt. Instead of reading the cookie database we ask Chrome
+# itself, over the DevTools protocol, and write a Netscape cookies.txt.
+
+chrome_binary() {
+  local candidate
+  for candidate in \
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    "$HOME/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    "/Applications/Chromium.app/Contents/MacOS/Chromium" \
+    "$(command -v google-chrome 2>/dev/null)" \
+    "$(command -v google-chrome-stable 2>/dev/null)" \
+    "$(command -v chromium 2>/dev/null)" \
+    "$(command -v chromium-browser 2>/dev/null)"; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+file_age_days() {
+  local file="$1" mtime now
+  [ -f "$file" ] || return 1
+  mtime=$(stat -f %m "$file" 2>/dev/null || stat -c %Y "$file" 2>/dev/null)
+  [ -n "$mtime" ] || return 1
+  now=$(date +%s)
+  printf '%s\n' $(( (now - mtime) / 86400 ))
+}
+
+cdp_ready() {
+  curl -fsS -m 2 "http://127.0.0.1:$1/json/version" >/dev/null 2>&1
+}
+
+# Dump cookies from a running Chrome debug port.
+# Exit 0 = written, 3 = browser reachable but no YouTube session yet.
+cdp_dump_cookies() {
+  python3 - "$1" "$2" <<'PY'
+import base64
+import json
+import os
+import socket
+import struct
+import sys
+import urllib.request
+
+port = int(sys.argv[1])
+dest = sys.argv[2]
+
+AUTH = {'SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LOGIN_INFO'}
+EXACT = {'SID', 'HSID', 'SSID', 'APISID', 'SAPISID', 'LOGIN_INFO', 'SIDCC',
+         'PREF', 'YSC', 'DEVICE_INFO', 'VISITOR_INFO1_LIVE',
+         'VISITOR_PRIVACY_METADATA', 'CONSENT', 'SOCS', 'NID'}
+DOMAINS = ('youtube', 'ytimg', 'googlevideo', 'google.com')
+
+
+class Reader:
+    def __init__(self, sock, buf=b''):
+        self.sock = sock
+        self.buf = buf
+
+    def read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError('CDP connection closed')
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+
+def ws_open(url):
+    hostport, _, path = url[5:].partition('/')
+    host, _, raw_port = hostport.partition(':')
+    sock = socket.create_connection((host, int(raw_port or 80)), timeout=15)
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock.sendall((
+        'GET /%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n'
+        'Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
+        'Sec-WebSocket-Version: 13\r\n\r\n' % (path, hostport, key)
+    ).encode())
+    buf = b''
+    while b'\r\n\r\n' not in buf:
+        chunk = sock.recv(8192)
+        if not chunk:
+            raise RuntimeError('CDP handshake closed')
+        buf += chunk
+    head, _, rest = buf.partition(b'\r\n\r\n')
+    if b' 101 ' not in head.split(b'\r\n')[0]:
+        raise RuntimeError('CDP handshake rejected')
+    return sock, rest
+
+
+def ws_send(sock, payload):
+    length = len(payload)
+    head = bytearray([0x81])
+    if length < 126:
+        head.append(0x80 | length)
+    elif length < 65536:
+        head.append(0x80 | 126)
+        head += struct.pack('>H', length)
+    else:
+        head.append(0x80 | 127)
+        head += struct.pack('>Q', length)
+    mask = os.urandom(4)
+    body = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+    sock.sendall(bytes(head) + mask + body)
+
+
+def ws_recv(reader):
+    first, second = reader.read(2)
+    opcode = first & 0x0F
+    length = second & 0x7F
+    if length == 126:
+        length = struct.unpack('>H', reader.read(2))[0]
+    elif length == 127:
+        length = struct.unpack('>Q', reader.read(8))[0]
+    mask = reader.read(4) if second & 0x80 else None
+    data = reader.read(length)
+    if mask:
+        data = bytes(byte ^ mask[i % 4] for i, byte in enumerate(data))
+    return opcode, data
+
+
+def cdp_call(sock, reader, call_id, method, params):
+    ws_send(sock, json.dumps({'id': call_id, 'method': method,
+                              'params': params}).encode())
+    while True:
+        opcode, data = ws_recv(reader)
+        if opcode != 0x1:
+            continue
+        message = json.loads(data)
+        if message.get('id') == call_id:
+            return message
+
+
+def main():
+    try:
+        info = json.load(urllib.request.urlopen(
+            'http://127.0.0.1:%d/json/version' % port, timeout=10))
+        sock, rest = ws_open(info['webSocketDebuggerUrl'])
+        message = cdp_call(sock, Reader(sock, rest), 1,
+                           'Storage.getCookies', {})
+    except Exception:
+        return 2
+
+    cookies = (message.get('result') or {}).get('cookies') or []
+    session = any(c.get('name') in AUTH and any(d in c.get('domain', '')
+                                                for d in DOMAINS)
+                  for c in cookies)
+
+    lines = ['# Netscape HTTP Cookie File', '']
+    count = 0
+    for cookie in cookies:
+        domain = cookie.get('domain', '')
+        name = cookie.get('name', '')
+        if not any(d in domain for d in DOMAINS):
+            continue
+        if not (name in EXACT or name.startswith('__Secure-')
+                or name.startswith('__Host-')):
+            continue
+        expires = cookie.get('expires', -1)
+        if not isinstance(expires, (int, float)) or expires < 0:
+            expires = 0
+        lines.append('\t'.join([
+            ('#HttpOnly_' if cookie.get('httpOnly') else '') + domain,
+            'TRUE' if domain.startswith('.') else 'FALSE',
+            cookie.get('path') or '/',
+            'TRUE' if cookie.get('secure') else 'FALSE',
+            str(int(expires)),
+            name,
+            cookie.get('value', ''),
+        ]))
+        count += 1
+
+    if not session or not count:
+        return 3
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+        handle.write('\n'.join(lines) + '\n')
+    return 0
+
+
+sys.exit(main())
+PY
+}
+
+# Open an isolated Chrome profile, wait for a YouTube login, save cookies.
+cookies_login() {
+  local bin profile port store timeout waited=0 rc browser_pid=""
+  store="$COOKIES_STORE"
+  profile="$LOGIN_PROFILE"
+  timeout="${SIPHON_LOGIN_TIMEOUT:-300}"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    err "Se necesita python3 para --cookies-login."
+    return 1
+  fi
+  bin=$(chrome_binary) || {
+    err "No se encontró Google Chrome ni Chromium."
+    return 1
+  }
+
+  mkdir -p "$profile" "$STATE_DIR" || return 1
+  chmod 700 "$profile" 2>/dev/null
+
+  pkill -f "user-data-dir=$profile" >/dev/null 2>&1
+  sleep 1
+
+  port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()') || return 1
+
+  echo
+  rule
+  printf '  %sSesión de YouTube%s\n' "$C_BOLD" "$C_RESET"
+  rule
+  info "Se abre Chrome con un perfil aislado, solo para Siphon."
+  info "Inicia sesión en YouTube. La detección es automática."
+  echo
+
+  if [ "$OS" = "macos" ]; then
+    open -na "$bin" --args --user-data-dir="$profile" \
+      --remote-debugging-port="$port" --no-first-run \
+      --no-default-browser-check "https://www.youtube.com" >/dev/null 2>&1
+  else
+    "$bin" --user-data-dir="$profile" --remote-debugging-port="$port" \
+      --no-first-run --no-default-browser-check \
+      "https://www.youtube.com" >/dev/null 2>&1 &
+    browser_pid=$!
+  fi
+
+  while [ "$waited" -lt 90 ] && ! cdp_ready "$port"; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if ! cdp_ready "$port"; then
+    err "Chrome no abrió el puerto de depuración."
+    pkill -f "user-data-dir=$profile" >/dev/null 2>&1
+    return 1
+  fi
+
+  waited=0
+  while [ "$waited" -lt "$timeout" ]; do
+    cdp_dump_cookies "$port" "$store" >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      break
+    fi
+    if [ "$rc" -ne 3 ]; then
+      err "No se pudo leer la sesión de Chrome."
+      pkill -f "user-data-dir=$profile" >/dev/null 2>&1
+      return 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+
+  pkill -f "user-data-dir=$profile" >/dev/null 2>&1
+  [ -n "$browser_pid" ] && kill "$browser_pid" >/dev/null 2>&1
+
+  if [ "$rc" -ne 0 ] || [ ! -s "$store" ]; then
+    err "No se detectó sesión de YouTube (tiempo agotado)."
+    return 1
+  fi
+
+  chmod 600 "$store" 2>/dev/null
+  ok "Sesión guardada: $store"
+  info "Se reutiliza sola en las próximas descargas."
+  COOKIES_FILE="$store"
+  COOKIES_BROWSER=""
+  return 0
+}
+
 load_config() {
   local file="$HOME/.siphonrc"
   [ -f "$file" ] || return 0
@@ -1632,6 +1921,9 @@ init_config() {
 # Netscape cookies.txt file (alternative to cookies_from_browser)
 # cookies=~/cookies.txt
 
+# Or let Siphon save a YouTube session for you:  siphon --cookies-login
+# (the file is stored in ~/.local/state/siphon/cookies.txt and reused)
+
 # Playlist resume file: auto | off | /path/to/archive.txt
 # archive=auto
 
@@ -1717,6 +2009,34 @@ doctor() {
   if [ -f "$DEST/.siphon-archive.txt" ]; then
     kv "Archivo" "$(wc -l < "$DEST/.siphon-archive.txt" | tr -d '[:space:]') entradas"
   fi
+
+  local cookie_src="" cookie_age
+  if [ -n "${COOKIES_FILE:-}" ]; then
+    cookie_src="$COOKIES_FILE"
+  elif [ -n "${COOKIES_BROWSER:-}" ]; then
+    cookie_src="navegador: $COOKIES_BROWSER"
+  elif [ -s "$COOKIES_STORE" ]; then
+    cookie_src="$COOKIES_STORE"
+  fi
+  if [ -n "$cookie_src" ]; then
+    cookie_age=$(file_age_days "$COOKIES_STORE" 2>/dev/null || true)
+    case "$cookie_src" in
+      "$COOKIES_STORE")
+        kv "Cookies" "$cookie_src (hace ${cookie_age:-?} días)"
+        ;;
+      *) kv "Cookies" "$cookie_src" ;;
+    esac
+  else
+    kv "Cookies" "ninguna (usa --cookies-login)"
+  fi
+
+  local plugin_dir="${XDG_CONFIG_HOME:-$HOME/.config}/yt-dlp/plugins"
+  if [ -e "$plugin_dir/bgutil-ytdlp-pot-provider.zip" ] || [ -d "$plugin_dir/bgutil-ytdlp-pot-provider" ]; then
+    kv "PO tokens" "bgutil instalado"
+  else
+    kv "PO tokens" "no instalado (opcional)"
+  fi
+
   if [ -f "$HOME/.siphonrc" ]; then
     kv "Config" "$HOME/.siphonrc"
   else
@@ -1816,6 +2136,8 @@ OPCIONES
   --no-archive              No usar archivo de reanudación
   --cookies-from-browser BROWSER
   --cookies FILE            cookies.txt en formato Netscape
+  --cookies-login           Abre Chrome, inicias sesión y guarda cookies
+  --forget-cookies          Borra las cookies guardadas
   --limit-rate RATE         Ej. 5M
   --extractor-args ARGS     Argumentos extra para yt-dlp
   --playlist-items RANGE    Solo esos elementos (ej. 1-10,15,20-)
@@ -1836,6 +2158,8 @@ VARIABLES
   SIPHON_AUDIO              mp3|wav|m4a
   SIPHON_ARCHIVE            auto|off|ruta
   SIPHON_COOKIES_FROM_BROWSER  safari|chrome|firefox|edge|brave
+  SIPHON_COOKIES            Ruta a cookies.txt
+  SIPHON_LOGIN_TIMEOUT      Espera del login en segundos (def. 300)
   SIPHON_RETRIES            Reintentos por descarga (def. 15)
   SIPHON_CONCURRENT_FRAGMENTS  Fragmentos en paralelo (def. 4)
   SIPHON_SLEEP_INTERVAL     Pausa entre elementos de una lista (def. 2)
@@ -1947,6 +2271,14 @@ while [ $# -gt 0 ]; do
       COOKIES_FILE="$2"
       shift 2
       ;;
+    --cookies-login)
+      COOKIES_LOGIN=1
+      shift
+      ;;
+    --forget-cookies)
+      FORGET_COOKIES=1
+      shift
+      ;;
     --limit-rate)
       need_value "$1" "${2:-}"
       LIMIT_RATE="$2"
@@ -1992,6 +2324,26 @@ DEST="${DEST:-$HOME/Downloads}"
 
 if ! validate_config; then
   exit 2
+fi
+
+if [ "$FORGET_COOKIES" = "1" ]; then
+  rm -f "$COOKIES_STORE"
+  ok "Cookies guardadas eliminadas."
+  [ "$COOKIES_LOGIN" = "1" ] || exit 0
+fi
+
+if [ "$COOKIES_LOGIN" = "1" ]; then
+  if ! cookies_login; then
+    exit 1
+  fi
+  if [ "${#URLS[@]}" -eq 0 ] && [ -z "$BATCH_FILE" ]; then
+    exit 0
+  fi
+fi
+
+# Reuse a saved session automatically, so a 403 is fixed without extra flags.
+if [ -z "$COOKIES_FILE" ] && [ -z "$COOKIES_BROWSER" ] && [ -s "$COOKIES_STORE" ]; then
+  COOKIES_FILE="$COOKIES_STORE"
 fi
 
 if [ "${INIT:-0}" = "1" ]; then

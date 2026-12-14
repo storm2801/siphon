@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-14
+
+### Added
+
+- `--cookies-login`: opens Chrome with a private profile, waits for a YouTube
+  login, and saves a Netscape `cookies.txt` in `~/.local/state/siphon/`.
+  Cookies are extracted over the DevTools protocol, so recent macOS Chrome
+  cookie encryption (`v11`) is not a problem.
+- `--forget-cookies`: deletes the saved session.
+- Saved cookies are reused automatically when no other cookie source is given.
+- `--doctor` now reports the cookie source, its age, and PO token provider status.
+- `SIPHON_LOGIN_TIMEOUT` to control how long `--cookies-login` waits.
+
+### Changed
+
+- 403 and sign-in errors now suggest `siphon --cookies-login` instead of asking
+  for Full Disk Access or a manual browser export.
+- The pre-download summary shows which session is in use.
+
+### Fixed
+
+- Echo the correct guidance when a browser cookie database is unreadable or
+  missing, instead of a generic message.
+
 ## [3.0.0] - 2026-12-13
 
 ### Added
