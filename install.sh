@@ -9,7 +9,7 @@
 
 set -u -o pipefail
 
-VERSION="3.0.0"
+VERSION="3.1.0"
 RAW_BASE="https://raw.githubusercontent.com/storm2801/siphon/main"
 REPO_URL="https://github.com/storm2801/siphon"
 BIN_DIR="${SIPHON_INSTALL_DIR:-$HOME/bin}"
