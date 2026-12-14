@@ -49,7 +49,7 @@ done
 
 printf '\nCLI basics\n'
 HOME="$TMP/home" "$SIPHON" --version > "$TMP/version.txt" 2>&1 || true
-check_contains "--version" "siphon 3.0.0" "$(cat "$TMP/version.txt")"
+check_contains "--version" "siphon 3.1.0" "$(cat "$TMP/version.txt")"
 
 HOME="$TMP/home" "$SIPHON" --help > "$TMP/help.txt" 2>&1 || true
 check_contains "--help usage" "MODO INTERACTIVO" "$(cat "$TMP/help.txt")"
