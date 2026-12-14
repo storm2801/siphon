@@ -31,6 +31,17 @@ if [ ! -x "$HOME/bin/siphon" ]; then
     clear 2>/dev/null || true
 fi
 
+# Keep the installed binary in sync when launched from a newer checkout.
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/siphon" ] && [ -x "$HOME/bin/siphon" ]; then
+    REPO_VERSION="$(grep -m1 '^VERSION=' "$SCRIPT_DIR/siphon" | cut -d'"' -f2)"
+    INSTALLED_VERSION="$("$HOME/bin/siphon" --version 2>/dev/null | awk '{print $2}')"
+    if [ -n "$REPO_VERSION" ] && [ "$REPO_VERSION" != "$INSTALLED_VERSION" ]; then
+        printf '   Updating Siphon %s -> %s...\n\n' "${INSTALLED_VERSION:-?}" "$REPO_VERSION"
+        cp "$SCRIPT_DIR/siphon" "$HOME/bin/siphon" && chmod +x "$HOME/bin/siphon"
+        clear 2>/dev/null || true
+    fi
+fi
+
 export PATH="$HOME/bin:$PATH"
 siphon
 
