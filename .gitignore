@@ -15,3 +15,11 @@
 *.tmp
 *.log
 *.pid
+*.part
+*.ytdl
+
+# Siphon runtime artifacts
+.siphon-archive.txt
+dist/
+coverage/
+tests/tmp/

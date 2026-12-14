@@ -1,136 +1,700 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC1003,SC2016  # spinner chars and literal $HOME
-# ==============================================================
+# shellcheck disable=SC2016  # literal $HOME in help text
+# ==============================================================================
 #  Siphon — a clean terminal downloader
-#  Works with YouTube, Instagram, TikTok, Facebook, X,
-#  Reddit, Vimeo, Twitch, SoundCloud, and everything
-#  yt-dlp supports. Just paste the link.
+#
+#  Frontend for yt-dlp. Works with YouTube, Instagram, TikTok, Facebook,
+#  X, Reddit, Vimeo, Twitch, SoundCloud, and everything yt-dlp supports.
 #
 #  License: MIT
 #  Requires: yt-dlp, ffmpeg
-# ==============================================================
+# ==============================================================================
 
-set -u
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+set -u -o pipefail
 
-VERSION="2.0.4"
-DEST="${SIPHON_DEST:-$HOME/Downloads}"
-TMP_INFO="/tmp/siphon_info.$$.json"
-FIFO="/tmp/siphon_fifo.$$"
-CFG_MODE="${SIPHON_MODE:-}"
-CFG_QUALITY="${SIPHON_QUALITY:-}"
-CFG_CONTAINER="${SIPHON_CONTAINER:-}"
-CFG_SUBS="${SIPHON_SUBS:-}"
-CFG_AUDIO_FMT="${SIPHON_AUDIO:-}"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+VERSION="3.0.0"
+PROJECT_URL="https://github.com/storm2801/siphon"
+RAW_BASE="https://raw.githubusercontent.com/storm2801/siphon/main"
+
+# ------------------------------------------------------------------ defaults --
+DEST="${SIPHON_DEST:-}"
+MODE="${SIPHON_MODE:-}"
+QUALITY="${SIPHON_QUALITY:-}"
+CONTAINER="${SIPHON_CONTAINER:-}"
+SUBS="${SIPHON_SUBS:-}"
+AUDIO_FMT="${SIPHON_AUDIO:-}"
+COOKIES_BROWSER="${SIPHON_COOKIES_FROM_BROWSER:-}"
+COOKIES_FILE="${SIPHON_COOKIES:-}"
+ARCHIVE_OPT="${SIPHON_ARCHIVE:-auto}"
+RETRIES="${SIPHON_RETRIES:-15}"
+FRAGMENTS="${SIPHON_CONCURRENT_FRAGMENTS:-4}"
+SLEEP_INTERVAL="${SIPHON_SLEEP_INTERVAL:-2}"
+MAX_SLEEP_INTERVAL="${SIPHON_MAX_SLEEP_INTERVAL:-6}"
+LIMIT_RATE="${SIPHON_LIMIT_RATE:-}"
+THROTTLED_RATE="${SIPHON_THROTTLED_RATE-100K}"
+EXTRACTOR_ARGS="${SIPHON_EXTRACTOR_ARGS:-}"
+PLAYLIST_ITEMS=""
+NOTIFY="${SIPHON_NOTIFY:-1}"
+OPEN_FOLDER="${SIPHON_OPEN_FOLDER:-1}"
+CAFFEINATE="${SIPHON_CAFFEINATE:-1}"
+DEBUG="${SIPHON_DEBUG:-0}"
+FORCE="${SIPHON_FORCE:-0}"
+
+SINGLE_TPL="%(title).150B [%(id)s].%(ext)s"
+PLAYLIST_TPL="%(playlist_title|Lista)s/%(playlist_index)03d - %(title).150B [%(id)s].%(ext)s"
+
+STATE_DIR="${SIPHON_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/siphon}"
+LOG_FILE="$STATE_DIR/siphon.log"
+DL_LOG="$STATE_DIR/downloads.log"
+RUN_LOG=""
+ASSETS_DIR="$STATE_DIR/runs"
+
+ASSUME_YES=0
+BATCH_MODE=0
+DRY_RUN=0
+
+META_KIND=""
+META_TITLE=""
+META_COUNT=0
+META_DURATION=0
+META_TOTAL_DURATION=0
+META_HEIGHTS=""
+
 _SIPHON_YTDLP_PID=""
+_SPINNER_PID=""
+_CAFFEINATE_PID=""
 _SIPHON_LAST_FILE=""
+LOCK_HELD=0
 
-OS="$(uname -s | tr "[:upper:]" "[:lower:]")"
+RUN_DOWNLOADED=0
+RUN_SKIPPED=0
+RUN_ERROR_COUNT=0
+RUN_ERRORS=()
+RUN_LOG_SEQ=0
+TOTAL_OK=0
+TOTAL_SKIPPED=0
+TOTAL_FAILED=0
+
+URLS=()
+BATCH_FILE=""
+
+# ------------------------------------------------------------------- runtime --
+OS="$(uname -s 2>/dev/null | tr '[:upper:]' '[:lower:]')"
 case "$OS" in
   darwin*) OS="macos" ;;
   linux*)  OS="linux"  ;;
   *)       OS="unknown" ;;
 esac
 
-read_clipboard() {
+TMP_ROOT="${TMPDIR:-/tmp}"
+TMP_DIR="$(mktemp -d "$TMP_ROOT/siphon.XXXXXX" 2>/dev/null)" || {
+  printf 'siphon: cannot create a temporary directory\n' >&2
+  exit 1
+}
+chmod 700 "$TMP_DIR" 2>/dev/null || true
+
+release_lock() {
+  if [ "${LOCK_HELD:-0}" = "1" ]; then
+    rm -rf "$STATE_DIR/lock" 2>/dev/null || true
+    LOCK_HELD=0
+  fi
+}
+
+cleanup() {
+  if [ -n "${_CAFFEINATE_PID:-}" ]; then
+    kill "$_CAFFEINATE_PID" 2>/dev/null || true
+  fi
+  release_lock
+  rm -rf "$TMP_DIR" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# --------------------------------------------------------------------- colors --
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_BLUE=$'\033[38;5;33m'
+  C_GREY=$'\033[38;5;245m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  TERM_UI=1
+else
+  C_RESET=""
+  C_BOLD=""
+  C_BLUE=""
+  C_GREY=""
+  C_RED=""
+  C_GREEN=""
+  C_YELLOW=""
+  TERM_UI=0
+fi
+
+rule() { printf '  %s──────────────────────────────────────────────────%s\n' "$C_GREY" "$C_RESET"; }
+kv()   { printf '  %s%-14s%s  %s\n' "$C_GREY" "$1" "$C_RESET" "$2"; }
+ok()   { printf '  %s✓%s  %s\n' "$C_GREEN" "$C_RESET" "$1"; }
+warn() { printf '  %s!%s  %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2; }
+err()  { printf '  %s✗%s  %s\n' "$C_RED" "$C_RESET" "$1" >&2; }
+info() { printf '  %s·%s  %s\n' "$C_GREY" "$C_RESET" "$1"; }
+
+sanitize_line() {
+  printf '%s' "$1" \
+    | LC_ALL=C tr -d '\000-\010\013\014\016-\037\177' \
+    | tr '\n\r\t' '   '
+}
+
+trunc() {
+  local s="$1" max="${2:-60}"
+  if [ "${#s}" -gt "$max" ]; then
+    printf '%s...' "${s:0:max-3}"
+  else
+    printf '%s' "$s"
+  fi
+}
+
+fmt_dur() {
+  local s="$1"
+  case "$s" in ''|*[!0-9]*) printf 'desconocida'; return 0 ;; esac
+  [ "$s" -le 0 ] && { printf 'desconocida'; return 0; }
+  local h=$((s / 3600)) m=$(((s % 3600) / 60)) sec=$((s % 60))
+  if [ "$h" -gt 0 ]; then
+    printf '%dh %dm %ds' "$h" "$m" "$sec"
+  elif [ "$m" -gt 0 ]; then
+    printf '%dm %ds' "$m" "$sec"
+  else
+    printf '%ds' "$sec"
+  fi
+}
+
+fmt_gb() {
+  local kb="$1"
+  awk -v kb="$kb" 'BEGIN { printf "%.1f GB", kb / 1048576 }'
+}
+
+estimate_human() {
+  local duration="$1" quality="$2"
+  awk -v d="$duration" -v q="$quality" 'BEGIN {
+    mb_per_hour = 2200;
+    if (q == "best") mb_per_hour = 3500;
+    else if (q == "2160") mb_per_hour = 8000;
+    else if (q == "1440") mb_per_hour = 5000;
+    else if (q == "1080") mb_per_hour = 2200;
+    else if (q == "720") mb_per_hour = 1100;
+    else if (q == "480") mb_per_hour = 600;
+    else if (q == "360") mb_per_hour = 350;
+    else if (q == "240") mb_per_hour = 200;
+    else if (q == "180") mb_per_hour = 150;
+    else if (q == "144") mb_per_hour = 120;
+    else if (q == "audio") mb_per_hour = 200;
+    mb = (d / 3600.0) * mb_per_hour;
+    if (mb < 1024) printf "%.0f MB", mb;
+    else printf "%.1f GB", mb / 1024.0;
+  }'
+}
+
+# --------------------------------------------------------------------- logging --
+rotate_log() {
+  local file="$1" max=5242880
+  [ -f "$file" ] || return 0
+  local size
+  size=$(wc -c < "$file" 2>/dev/null | tr -d '[:space:]')
+  case "$size" in ''|*[!0-9]*) return 0 ;; esac
+  if [ "$size" -gt "$max" ]; then
+    mv -f "$file" "$file.1" 2>/dev/null || true
+  fi
+}
+
+log_event() {
+  local level="$1"
+  shift
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  rotate_log "$LOG_FILE"
+  printf '%s [%s] %s\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" "$level" "$(sanitize_line "$*")" \
+    >> "$LOG_FILE" 2>/dev/null || true
+  chmod 600 "$LOG_FILE" 2>/dev/null || true
+}
+
+register_download() {
+  local url="$1" file="$2"
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  rotate_log "$DL_LOG"
+  printf '%s\t%s\t%s\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" \
+    "$(sanitize_line "$url")" \
+    "$(sanitize_line "$file")" \
+    >> "$DL_LOG" 2>/dev/null || true
+  chmod 600 "$DL_LOG" 2>/dev/null || true
+  log_event "OK" "$url -> $file"
+}
+
+start_run_log() {
+  mkdir -p "$ASSETS_DIR" 2>/dev/null || true
+  chmod 700 "$ASSETS_DIR" 2>/dev/null || true
+  RUN_LOG_SEQ=$((RUN_LOG_SEQ + 1))
+  RUN_LOG="$ASSETS_DIR/run-$(date '+%Y%m%d-%H%M%S')-$$-$RUN_LOG_SEQ.log"
+  : > "$RUN_LOG" 2>/dev/null || RUN_LOG=""
+  [ -n "$RUN_LOG" ] && chmod 600 "$RUN_LOG" 2>/dev/null || true
+}
+
+# --------------------------------------------------------------------- system --
+notify() {
+  local title="$1" msg="$2"
+  [ "$NOTIFY" = "1" ] || return 0
+
+  msg=$(sanitize_line "$msg")
+  [ "${#msg}" -gt 180 ] && msg="${msg:0:177}..."
+
   case "$OS" in
-    macos) pbpaste 2>/dev/null ;;
+    macos)
+      if command -v osascript >/dev/null 2>&1; then
+        local esc
+        esc=${msg//\\/\\\\}
+        esc=${esc//\"/\\\"}
+        local tesc
+        tesc=${title//\\/\\\\}
+        tesc=${tesc//\"/\\\"}
+        osascript -e "display notification \"$esc\" with title \"$tesc\"" >/dev/null 2>&1 || true
+      fi
+      ;;
     linux)
-      if command -v wl-paste >/dev/null 2>&1; then wl-paste 2>/dev/null
-      elif command -v xclip >/dev/null 2>&1; then xclip -selection clipboard -o 2>/dev/null
-      elif command -v xsel >/dev/null 2>&1; then xsel --clipboard --output 2>/dev/null
+      if command -v notify-send >/dev/null 2>&1; then
+        notify-send "$title" "$msg" >/dev/null 2>&1 || true
       fi
       ;;
   esac
 }
 
 open_folder() {
+  local folder="$1"
+  [ "$OPEN_FOLDER" = "1" ] || return 0
+  [ -d "$folder" ] || return 0
   case "$OS" in
-    macos) open "$1" 2>/dev/null || true ;;
-    linux) xdg-open "$1" 2>/dev/null || true ;;
+    macos) open "$folder" >/dev/null 2>&1 || true ;;
+    linux) xdg-open "$folder" >/dev/null 2>&1 || true ;;
   esac
 }
 
-C_RESET=$'\033[0m'
-C_BOLD=$'\033[1m'
-C_BLUE=$'\033[38;5;33m'
-C_GREY=$'\033[38;5;245m'
-C_RED=$'\033[31m'
-C_GREEN=$'\033[32m'
-C_YELLOW=$'\033[33m'
-
-rule() { printf '  %s──────────────────────────────────────────────────%s\n' "$C_GREY" "$C_RESET"; }
-kv()   { printf '  %s%-12s%s  %s\n' "$C_GREY" "$1" "$C_RESET" "$2"; }
-ok()   { printf '  %s✓%s  %s\n' "$C_GREEN" "$C_RESET" "$1"; }
-warn() { printf '  %s!%s  %s\n' "$C_YELLOW" "$C_RESET" "$1" >&2; }
-err()  { printf '  %s✗%s  %s\n' "$C_RED" "$C_RESET" "$1"; }
-info() { printf '  %s·%s  %s\n' "$C_GREY" "$C_RESET" "$1"; }
-
-notify() {
-  local title="$1" msg="$2"
+read_clipboard() {
   case "$OS" in
-    macos)
-      if command -v osascript >/dev/null 2>&1; then
-        osascript -e "display notification \"$msg\" with title \"$title\"" 2>/dev/null || true
-      fi
-      ;;
+    macos) pbpaste 2>/dev/null ;;
     linux)
-      if command -v notify-send >/dev/null 2>&1; then
-        notify-send "$title" "$msg" 2>/dev/null || true
+      if command -v wl-paste >/dev/null 2>&1; then
+        wl-paste 2>/dev/null
+      elif command -v xclip >/dev/null 2>&1; then
+        xclip -selection clipboard -o 2>/dev/null
+      elif command -v xsel >/dev/null 2>&1; then
+        xsel --clipboard --output 2>/dev/null
       fi
       ;;
   esac
 }
 
-log_download() {
-  local url="$1" file="$2"
-  local log="$HOME/.siphon_log"
-  local ts
-  ts="$(date '+%Y-%m-%d %H:%M:%S')"
-  printf '%s | %s | %s\n' "$ts" "$url" "$file" >> "$log" 2>/dev/null || true
+disk_free_kb() {
+  df -Pk "$1" 2>/dev/null | awk 'NR==2 { print $4 }'
 }
 
-on_interrupt() {
-  trap - INT
+start_caffeinate() {
+  [ "$OS" = "macos" ] || return 0
+  [ "$CAFFEINATE" = "1" ] || return 0
+  command -v caffeinate >/dev/null 2>&1 || return 0
+  caffeinate -i -w $$ >/dev/null 2>&1 &
+  _CAFFEINATE_PID=$!
+}
+
+# ------------------------------------------------------------------- signals --
+kill_child() {
   if [ -n "${_SIPHON_YTDLP_PID:-}" ]; then
     kill -INT "$_SIPHON_YTDLP_PID" 2>/dev/null || true
     wait "$_SIPHON_YTDLP_PID" 2>/dev/null || true
+    _SIPHON_YTDLP_PID=""
   fi
-  printf '\r\033[K'
-  rm -f "$TMP_INFO" "$FIFO" 2>/dev/null
-  printf '\n  %sCancelado.%s\n' "$C_YELLOW" "$C_RESET"
-  exit 130
 }
-trap on_interrupt INT
+
+on_signal() {
+  local code="$1"
+  trap '' INT TERM HUP
+  kill_child
+  if [ -n "${_SPINNER_PID:-}" ]; then
+    kill "$_SPINNER_PID" 2>/dev/null || true
+    _SPINNER_PID=""
+  fi
+  printf '\r\033[K\n' >&2
+  warn "Cancelado."
+  log_event "CANCEL" "interrupted"
+  exit "$code"
+}
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+
+# -------------------------------------------------------------------- spinner --
+spinner_start() {
+  local pid="$1" label="$2"
+  [ "$TERM_UI" = "1" ] || return 0
+  (
+    local chars='|/-\'
+    local i=0
+    while kill -0 "$pid" 2>/dev/null; do
+      printf '\r    %s%s%s  %s…' "$C_BLUE" "${chars:$((i % 4)):1}" "$C_RESET" "$label" >&2
+      sleep 0.15
+      i=$((i + 1))
+    done
+  ) &
+  _SPINNER_PID=$!
+}
+
+spinner_stop() {
+  if [ -n "${_SPINNER_PID:-}" ]; then
+    kill "$_SPINNER_PID" 2>/dev/null || true
+    wait "$_SPINNER_PID" 2>/dev/null || true
+    _SPINNER_PID=""
+  fi
+  [ "$TERM_UI" = "1" ] && printf '\r\033[K' >&2
+  return 0
+}
+
+# ---------------------------------------------------------------- validation --
+normalize_mode() {
+  case "$1" in
+    1|video|vídeo) printf 'video' ;;
+    2|audio|música|musica) printf 'audio' ;;
+    *) return 1 ;;
+  esac
+}
+
+normalize_container() {
+  case "$1" in
+    1|mp4|MP4) printf 'mp4' ;;
+    2|mkv|MKV) printf 'mkv' ;;
+    *) return 1 ;;
+  esac
+}
+
+normalize_quality() {
+  local q="$1"
+  q="${q%p}"
+  case "$q" in
+    best|mejor|max|máx|maxima|máxima) printf 'best' ;;
+    2160|1440|1080|720|480|360|240|180|144) printf '%s' "$q" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Output: none | es | es-embed | en | en-embed | both | both-embed
+normalize_subs() {
+  case "$1" in
+    1|none|no|off|"") printf 'none' ;;
+    2|es-embed) printf 'es-embed' ;;
+    3|es) printf 'es' ;;
+    4|en-embed) printf 'en-embed' ;;
+    5|en) printf 'en' ;;
+    6|both-embed) printf 'both-embed' ;;
+    7|both) printf 'both' ;;
+    *) return 1 ;;
+  esac
+}
+
+normalize_audio() {
+  case "$1" in
+    1|mp3) printf 'mp3' ;;
+    2|wav) printf 'wav' ;;
+    3|m4a) printf 'm4a' ;;
+    *) return 1 ;;
+  esac
+}
+
+valid_number() {
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+valid_url() {
+  case "$1" in
+    http://*|https://*) ;;
+    *) return 1 ;;
+  esac
+  case "$1" in
+    *[[:space:]]*|*[[:cntrl:]]*) return 1 ;;
+  esac
+  return 0
+}
+
+# ----------------------------------------------------------------------- deps --
+acquire_lock() {
+  [ "${SIPHON_NO_LOCK:-0}" = "1" ] && return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  local lockdir="$STATE_DIR/lock" pid
+  if ! mkdir "$lockdir" 2>/dev/null; then
+    pid=$(cat "$lockdir/pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      err "Otra instancia de siphon está descargando (PID $pid)."
+      info "Espera a que termine o elimina $lockdir si es un cierre incorrecto."
+      exit 3
+    fi
+    rm -rf "$lockdir" 2>/dev/null || true
+    if ! mkdir "$lockdir" 2>/dev/null; then
+      warn "No pude crear el bloqueo; continúo sin él."
+      return 0
+    fi
+  fi
+  printf '%s' "$$" > "$lockdir/pid" 2>/dev/null || true
+  chmod 600 "$lockdir/pid" 2>/dev/null || true
+  LOCK_HELD=1
+}
 
 check_deps() {
   local missing=0
-  command -v yt-dlp >/dev/null 2>&1 || { err "Falta yt-dlp"; missing=1; }
-  command -v ffmpeg >/dev/null 2>&1 || { err "Falta ffmpeg"; missing=1; }
+  if ! command -v yt-dlp >/dev/null 2>&1; then
+    err "Falta yt-dlp"
+    missing=1
+  fi
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    err "Falta ffmpeg"
+    missing=1
+  fi
   if [ "$missing" = "1" ]; then
-    printf '\n  %sInstálalos con:%s\n    brew install yt-dlp ffmpeg\n\n' "$C_BOLD" "$C_RESET"
+    printf '\n  %sInstálalos con:%s\n\n' "$C_BOLD" "$C_RESET" >&2
+    case "$OS" in
+      macos) printf '    brew install yt-dlp ffmpeg\n\n' >&2 ;;
+      linux)
+        printf '    Debian/Ubuntu: sudo apt install yt-dlp ffmpeg\n' >&2
+        printf '    Fedora/RHEL:   sudo dnf install yt-dlp ffmpeg\n' >&2
+        printf '    Arch:          sudo pacman -S yt-dlp ffmpeg\n\n' >&2
+        ;;
+      *) printf '    Instala yt-dlp y ffmpeg con tu gestor de paquetes.\n\n' >&2 ;;
+    esac
     exit 1
   fi
-  mkdir -p "$DEST" || { err "No puedo crear $DEST"; exit 1; }
+
+  mkdir -p "$DEST" 2>/dev/null || true
+  if [ ! -d "$DEST" ] || [ ! -w "$DEST" ]; then
+    err "No puedo escribir en el destino: $DEST"
+    exit 1
+  fi
+  if ! touch "$DEST/.siphon-write-test.$$" 2>/dev/null; then
+    err "El destino no admite escritura: $DEST"
+    exit 1
+  fi
+  rm -f "$DEST/.siphon-write-test.$$" 2>/dev/null || true
 }
 
-choose() {
-  case "$1" in *Formato*) [ -n "$CFG_AUDIO_FMT" ] && { printf "%s" "$CFG_AUDIO_FMT"; return 0; } ;; *Contenedor*) [ -n "$CFG_CONTAINER" ] && { printf "%s" "$CFG_CONTAINER"; return 0; } ;; *Sub*) [ -n "$CFG_SUBS" ] && { printf "%s" "$CFG_SUBS"; return 0; } ;; *audio*) [ -n "$CFG_MODE" ] && { printf "%s" "$CFG_MODE"; return 0; } ;; esac
-  local prompt="$1"; shift
-  local opts=("$@")
-  local n=${#opts[@]}
+# ------------------------------------------------------------------- metadata --
+parse_meta() {
+  local a b
+  IFS=$'\t' read -r META_KIND META_TITLE a b < "$TMP_DIR/meta.tsv" || return 1
+  META_TITLE=$(sanitize_line "$META_TITLE")
+  if [ "$META_KIND" = "playlist" ]; then
+    META_COUNT="${a:-0}"
+    META_TOTAL_DURATION="${b:-0}"
+    META_DURATION=0
+    META_HEIGHTS=""
+    valid_number "$META_COUNT" || META_COUNT=0
+    valid_number "$META_TOTAL_DURATION" || META_TOTAL_DURATION=0
+  else
+    META_KIND="video"
+    META_DURATION="${a:-0}"
+    META_HEIGHTS="${b:-}"
+    META_COUNT=1
+    META_TOTAL_DURATION="${META_DURATION}"
+    valid_number "$META_DURATION" || META_DURATION=0
+    valid_number "$META_TOTAL_DURATION" || META_TOTAL_DURATION=0
+  fi
+  [ -n "$META_TITLE" ] || META_TITLE="Sin título"
+  return 0
+}
+
+fallback_meta() {
+  local url="$1" count title dur maxh
+  count=$(yt-dlp --ignore-config --flat-playlist --simulate --no-warnings \
+    --socket-timeout 30 --print "%(playlist_count)s" "$url" 2>/dev/null \
+    | head -n 1 | tr -d '[:space:]') || true
+  case "$count" in ''|*[!0-9]*) count=0 ;; esac
+
+  if [ "$count" -gt 0 ]; then
+    title=$(yt-dlp --ignore-config --flat-playlist --simulate --no-warnings \
+      --socket-timeout 30 --print "%(playlist_title)s" "$url" 2>/dev/null \
+      | head -n 1) || true
+    dur=$(yt-dlp --ignore-config --flat-playlist --simulate --no-warnings \
+      --socket-timeout 30 --print "%(duration)s" "$url" 2>/dev/null \
+      | awk '$1 ~ /^[0-9]+$/ { s += $1 } END { printf "%d", s }') || dur=0
+    printf 'playlist\t%s\t%s\t%s\n' "$(sanitize_line "${title:-Sin título}")" "$count" "${dur:-0}" \
+      > "$TMP_DIR/meta.tsv"
+    return 0
+  fi
+
+  title=$(yt-dlp --ignore-config --no-playlist --simulate --no-warnings \
+    --socket-timeout 30 --print "%(title)s" "$url" 2>/dev/null | head -n 1) || true
+  dur=$(yt-dlp --ignore-config --no-playlist --simulate --no-warnings \
+    --socket-timeout 30 --print "%(duration)s" "$url" 2>/dev/null | head -n 1) || true
+  maxh=$(yt-dlp --ignore-config --no-playlist --simulate --no-warnings \
+    --socket-timeout 30 --print "%(height)s" "$url" 2>/dev/null | head -n 1) || true
+  case "$dur" in ''|*[!0-9]*) dur=0 ;; esac
+  case "$maxh" in ''|*[!0-9]*) maxh=0 ;; esac
+  printf 'video\t%s\t%s\t%s\n' \
+    "$(sanitize_line "${title:-Sin título}")" "$dur" "$maxh" > "$TMP_DIR/meta.tsv"
+  return 0
+}
+
+fetch_meta() {
+  local url="$1"
+  local json="$TMP_DIR/meta.json"
+  local errf="$TMP_DIR/meta.err"
+  rm -f "$json" "$errf" "$TMP_DIR/meta.tsv"
+
+  yt-dlp --ignore-config -J --flat-playlist --no-warnings \
+    --socket-timeout 30 "$url" > "$json" 2> "$errf" &
+  local pid=$! rc
+  _SIPHON_YTDLP_PID=$pid
+  spinner_start "$pid" "Obteniendo información"
+  wait "$pid"
+  rc=$?
+  _SIPHON_YTDLP_PID=""
+  spinner_stop
+
+  if [ "$rc" -ne 0 ] || [ ! -s "$json" ]; then
+    if [ -s "$errf" ]; then
+      local last
+      last=$(tail -n 3 "$errf" 2>/dev/null | tr '\n' ' ')
+      [ -n "$last" ] && info "yt-dlp: $(trunc "$last" 100)"
+    fi
+    return 1
+  fi
+
+  if command -v python3 >/dev/null 2>&1; then
+    if ! python3 - "$json" > "$TMP_DIR/meta.tsv" 2>/dev/null <<'PY'
+import json
+import sys
+
+
+def clean(value):
+    return " ".join(str(value or "").split())
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception:
+    sys.exit(1)
+
+entries = data.get("entries")
+is_playlist = data.get("_type") in ("playlist", "multi_video") or bool(entries)
+
+if is_playlist:
+    items = [item for item in (entries or []) if item]
+    count = data.get("playlist_count") or len(items)
+    total = sum(int(item.get("duration") or 0) for item in items)
+    print("playlist\t%s\t%s\t%s" % (clean(data.get("title") or "Sin título"), count, total))
+else:
+    heights = sorted(
+        {int(fmt["height"]) for fmt in (data.get("formats") or []) if fmt.get("height")},
+        reverse=True,
+    )
+    print("video\t%s\t%s\t%s" % (
+        clean(data.get("title") or "Sin título"),
+        int(data.get("duration") or 0),
+        ",".join(str(height) for height in heights[:8]),
+    ))
+PY
+    then
+      rm -f "$TMP_DIR/meta.tsv"
+    fi
+  fi
+
+  if [ ! -s "$TMP_DIR/meta.tsv" ]; then
+    if ! fallback_meta "$url"; then
+      return 1
+    fi
+  fi
+
+  parse_meta
+}
+
+estimate_gb() {
+  local duration="$1" quality="$2"
+  awk -v d="$duration" -v q="$quality" 'BEGIN {
+    mb_per_hour = 2200;
+    if (q == "best") mb_per_hour = 3500;
+    else if (q == "2160") mb_per_hour = 8000;
+    else if (q == "1440") mb_per_hour = 5000;
+    else if (q == "1080") mb_per_hour = 2200;
+    else if (q == "720") mb_per_hour = 1100;
+    else if (q == "480") mb_per_hour = 600;
+    else if (q == "360") mb_per_hour = 350;
+    else if (q == "240") mb_per_hour = 200;
+    else if (q == "180") mb_per_hour = 150;
+    else if (q == "144") mb_per_hour = 120;
+    else if (q == "audio") mb_per_hour = 200;
+    printf "%.0f", (d / 3600.0) * mb_per_hour / 1024.0;
+  }'
+}
+
+check_disk_space() {
+  local duration="$1" quality="$2" free_kb free_gb estimate
+  free_kb=$(disk_free_kb "$DEST")
+  case "$free_kb" in ''|*[!0-9]*) return 0 ;; esac
+  free_gb=$((free_kb / 1048576))
+
+  if [ "$duration" -gt 0 ]; then
+    estimate=$(estimate_gb "$duration" "$quality")
+    [ "$estimate" -lt 1 ] && estimate=1
+    if [ "$free_gb" -lt 2 ]; then
+      err "Solo quedan ${free_gb} GB libres. Libera espacio antes de descargar."
+      [ "$FORCE" = "1" ] || return 1
+    fi
+    if [ "$estimate" -gt "$free_gb" ]; then
+      warn "Espacio insuficiente: necesitas ~${estimate} GB y hay ${free_gb} GB libres."
+      if [ "$ASSUME_YES" = "1" ] && [ "$FORCE" != "1" ]; then
+        err "Descarga cancelada. Usa SIPHON_FORCE=1 para ignorar esta comprobación."
+        return 1
+      fi
+    fi
+  elif [ "$free_gb" -lt 2 ]; then
+    err "Solo quedan ${free_gb} GB libres."
+    [ "$FORCE" = "1" ] || return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------- menus --
+ask_menu() {
+  local prompt="$1" default="$2"
+  shift 2
+  local n=$# i ans opt
+
+  if [ ! -t 0 ]; then
+    printf '%s' "$default"
+    return 0
+  fi
+
   printf '\n  %s%s%s\n' "$C_BOLD" "$prompt" "$C_RESET" >&2
-  local i=1 o
-  for o in "${opts[@]}"; do
-    printf '    %s%d)%s  %s\n' "$C_BLUE" "$i" "$C_RESET" "$o" >&2
+  i=1
+  for opt in "$@"; do
+    if [ "$i" = "$default" ]; then
+      printf '    %s%d)%s  %s  %s(por defecto)%s\n' \
+        "$C_BLUE" "$i" "$C_RESET" "$opt" "$C_GREY" "$C_RESET" >&2
+    else
+      printf '    %s%d)%s  %s\n' "$C_BLUE" "$i" "$C_RESET" "$opt" >&2
+    fi
     i=$((i + 1))
   done
-  local ans
+
   while :; do
     printf '    %s>%s ' "$C_BLUE" "$C_RESET" >&2
-    read -r ans || exit 130
-    ans="$(printf '%s' "$ans" | tr -d '[:space:]')"
-    case "$ans" in ''|*[!0-9]*) warn "Escribe un número del 1 al $n"; continue ;; esac
+    if ! read -r ans; then
+      printf '\n' >&2
+      printf '%s' "$default"
+      return 0
+    fi
+    ans=$(printf '%s' "$ans" | tr -d '[:space:]')
+    [ -z "$ans" ] && ans="$default"
+    case "$ans" in
+      ''|*[!0-9]*) warn "Escribe un número del 1 al $n"; continue ;;
+    esac
     if [ "$ans" -ge 1 ] && [ "$ans" -le "$n" ]; then
       printf '%s' "$ans"
       return 0
@@ -139,596 +703,795 @@ choose() {
   done
 }
 
+confirm() {
+  local prompt="$1" default="$2" ans
+  if [ "$ASSUME_YES" = "1" ] || [ ! -t 0 ]; then
+    case "$default" in [sS]*) return 0 ;; *) return 1 ;; esac
+  fi
+  printf '\n  %s%s%s ' "$C_BOLD" "$prompt" "$C_RESET"
+  if ! read -r ans; then
+    printf '\n'
+    return 1
+  fi
+  ans=$(printf '%s' "$ans" | tr -d '[:space:]')
+  case "${ans:-$default}" in [sSyY]*) return 0 ;; *) return 1 ;; esac
+}
+
 ask_url() {
-  local url=""
+  local url clip
   while :; do
-    printf '
-  %sPega la URL del vídeo:%s %s[Enter = portapapeles, q = salir]%s
-' \
+    printf '\n  %sPega la URL:%s %s[Enter = portapapeles, q = salir]%s\n' \
       "$C_BOLD" "$C_RESET" "$C_GREY" "$C_RESET" >&2
     printf '    %s>%s ' "$C_BLUE" "$C_RESET" >&2
-    read -r url || exit 130
-    url="$(printf '%s' "$url" | tr -d '[:space:]')"
+    if ! read -r url; then
+      printf '\n' >&2
+      return 1
+    fi
+    url=$(printf '%s' "$url" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    url=${url#\"}; url=${url%\"}
+    url=${url#\'}; url=${url%\'}
 
     case "$url" in q|Q) return 1 ;; esac
 
     if [ -z "$url" ]; then
-      local clip=""
-      clip="$(read_clipboard 2>/dev/null | tr -d '[:space:]')"
-      case "$clip" in
-        http://*|https://*)
-          printf '    %s✓%s  Tomada del portapapeles: %s%s%s
-' \
-            "$C_GREEN" "$C_RESET" "$C_GREY" "$(trunc "$clip" 55)" "$C_RESET" >&2
-          printf '%s' "$clip"
-          return 0
-          ;;
-      esac
-      warn "No has pegado nada y el portapapeles no contiene una URL."
+      clip=$(read_clipboard 2>/dev/null | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      if valid_url "$clip"; then
+        printf '    %s✓%s  Portapapeles: %s%s%s\n' \
+          "$C_GREEN" "$C_RESET" "$C_GREY" "$(trunc "$clip" 55)" "$C_RESET" >&2
+        printf '%s' "$clip"
+        return 0
+      fi
+      warn "No hay ninguna URL en el portapapeles."
       continue
     fi
 
-    case "$url" in
-      http://*|https://*) printf '%s' "$url"; return 0 ;;
-      *) warn "Eso no parece una URL (debe empezar por http)." ;;
-    esac
-  done
-}
-
-detect_platform() {
-  case "$1" in
-    *youtube.com*|*youtu.be*)    printf 'YouTube' ;;
-    *instagram.com*)             printf 'Instagram' ;;
-    *tiktok.com*)                printf 'TikTok' ;;
-    *facebook.com*|*fb.watch*)   printf 'Facebook' ;;
-    *twitter.com*|*x.com*)       printf 'X' ;;
-    *reddit.com*)                printf 'Reddit' ;;
-    *vimeo.com*)                 printf 'Vimeo' ;;
-    *twitch.tv*)                 printf 'Twitch' ;;
-    *soundcloud.com*)            printf 'SoundCloud' ;;
-    *dailymotion.com*)           printf 'Dailymotion' ;;
-    *)                           printf 'Web' ;;
-  esac
-}
-
-fetch_info() {
-  local url="$1"
-  rm -f "$TMP_INFO"
-  yt-dlp -J --flat-playlist --no-warnings "$url" > "$TMP_INFO" 2>/dev/null &
-  local pid=$!
-  _SIPHON_YTDLP_PID=$pid
-
-  local chars='|/-\\'
-  local i=0
-  while kill -0 "$pid" 2>/dev/null; do
-    printf '\r    %s%s%s  Obteniendo información…' \
-      "$C_BLUE" "${chars:$((i % 4)):1}" "$C_RESET" >&2
-    sleep 0.1
-    i=$((i+1))
-  done
-
-  wait "$pid"
-  local rc=$?
-  _SIPHON_YTDLP_PID=""
-  printf '\r\033[K' >&2
-
-  if [ "$rc" -ne 0 ] || [ ! -s "$TMP_INFO" ]; then
-    rm -f "$TMP_INFO"
-    return 1
-  fi
-
-  python3 - "$TMP_INFO" <<'PY'
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(1)
-if d.get('_type') == 'playlist':
-    entries = d.get('entries', []) or []
-    print('playlist')
-    print(d.get('title', 'Sin título'))
-    print(len(entries))
-    print('')
-else:
-    heights = sorted({int(f['height']) for f in d.get('formats', []) if f.get('height')}, reverse=True)
-    dur = d.get('duration') or 0
-    print('video')
-    print(d.get('title', 'Sin título'))
-    print(int(dur))
-    print(','.join(map(str, heights)))
-PY
-  local prc=$?
-  rm -f "$TMP_INFO"
-  return $prc
-}
-
-fmt_dur() {
-  local s=$1
-  if [ "$s" -le 0 ]; then printf 'desconocida'; return; fi
-  local h=$((s / 3600)) m=$(((s % 3600) / 60)) sec=$((s % 60))
-  if [ "$h" -gt 0 ]; then printf '%dh %dm %ds' "$h" "$m" "$sec"
-  elif [ "$m" -gt 0 ]; then printf '%dm %ds' "$m" "$sec"
-  else printf '%ds' "$sec"; fi
-}
-
-trunc() {
-  local s="$1" max="${2:-55}"
-  if [ "${#s}" -gt "$max" ]; then printf '%s...' "${s:0:max-3}"; else printf '%s' "$s"; fi
-}
-
-confirm() {
-  local prompt="$1" default="$2" ans
-  printf '\n  %s%s%s ' "$C_BOLD" "$prompt" "$C_RESET"
-  read -r ans || exit 130
-  ans="$(printf '%s' "$ans" | tr -d '[:space:]')"
-  case "${ans:-$default}" in [sSyY]*) return 0 ;; *) return 1 ;; esac
-}
-
-draw_bar() {
-  local pct="$1"
-  local speed="${2:-}"
-  local eta="${3:-}"
-  local width=30
-  local filled=$((pct * width / 100))
-  local empty=$((width - filled))
-  local fp="" ep="" i=0
-  while [ "$i" -lt "$filled" ]; do fp="${fp}█"; i=$((i+1)); done
-  i=0
-  while [ "$i" -lt "$empty" ]; do ep="${ep}░"; i=$((i+1)); done
-
-  speed="${speed// /}"
-  eta="${eta// /}"
-  case "$speed" in ""|N/A*|Unknown*|*%*) speed="" ;; esac
-  case "$eta"   in ""|N/A*|Unknown*|*%*) eta=""   ;; esac
-
-  local extra=""
-  if [ -n "$speed" ]; then extra="  ·  ${speed}"; fi
-  if [ -n "$eta" ]; then extra="${extra}  ·  ETA ${eta}"; fi
-
-  printf '\r\033[K      %s[%s%s%s%s]%s %3d%%%s' \
-    "$C_GREY" "$C_BLUE" "$fp" "$C_GREY" "$ep" "$C_RESET" "$pct" "$extra"
-}
-
-run_download() {
-  local url="$1"
-  shift
-  local -a dlargs=("$@")
-  _SIPHON_LAST_FILE=""
-
-  rm -f "$FIFO"
-  mkfifo "$FIFO" || { err "No pude crear el FIFO"; return 1; }
-
-  yt-dlp "${dlargs[@]}" "$url" > "$FIFO" 2>&1 &
-  _SIPHON_YTDLP_PID=$!
-
-  local line pct pct_int last_pct=0 current_bar=0
-
-  while IFS= read -r line; do
-    case "$line" in
-      __SIPHON_PROG__*)
-        local data="${line#__SIPHON_PROG__}"
-        local raw_pct speed eta
-        raw_pct="${data%%|*}"
-        data="${data#*|}"
-        speed="${data%%|*}"
-        eta="${data#*|}"
-        raw_pct="${raw_pct//[!0-9.]/}"
-        pct_int="${raw_pct%%.*}"
-        case "$pct_int" in ''|*[!0-9]*) continue ;; esac
-        if [ "$pct_int" -gt 100 ]; then pct_int=100; fi
-        if [ "$pct_int" -ge "$last_pct" ]; then
-          draw_bar "$pct_int" "$speed" "$eta"
-          last_pct=$pct_int
-          current_bar=1
-        fi
-        ;;
-      *"Destination:"*)
-        if [ "$current_bar" = "1" ]; then printf '\n'; fi
-        local fullpath="${line#*Destination: }"
-        local fname="${fullpath##*/}"
-        local label
-        case "$fname" in
-          *.m4a|*.mp3|*.opus|*.ogg|*.flac) label="Audio" ;;
-          *.mp4|*.mkv|*.webm)              label="Vídeo" ;;
-          *)                                label="Stream" ;;
-        esac
-        fname="$(trunc "$fname" 55)"
-        printf '    %s▸%s %s %s%s%s\n' \
-          "$C_BLUE" "$C_RESET" "$label" "$C_GREY" "$fname" "$C_RESET"
-        last_pct=0
-        current_bar=0
-        ;;
-      *"has already been downloaded"*)
-        if [ "$current_bar" = "1" ]; then printf '\n'; fi
-        local tmp="${line%% has already*}"
-        tmp="${tmp#*\] }"
-        local fname="${tmp##*/}"
-        fname="$(trunc "$fname" 55)"
-        printf '    %s·%s Ya descargado %s%s%s\n' \
-          "$C_GREY" "$C_RESET" "$C_GREY" "$fname" "$C_RESET"
-        last_pct=0
-        current_bar=0
-        ;;
-      *Merger*)
-        if [ "$current_bar" = "1" ]; then printf '\n'; fi
-        printf '    %s·%s Combinando pistas…\n' "$C_GREY" "$C_RESET"
-        last_pct=0
-        current_bar=0
-        ;;
-      *"ERROR:"*)
-        if [ "$current_bar" = "1" ]; then printf '\n'; fi
-        printf '    %s%s%s\n' "$C_RED" "$line" "$C_RESET" >&2
-        last_pct=0
-        current_bar=0
-        ;;
-      *"WARNING:"*)
-        if [ "$current_bar" = "1" ]; then printf '\n'; fi
-        printf '    %s%s%s\n' "$C_YELLOW" "$line" "$C_RESET"
-        last_pct=0
-        current_bar=0
-        ;;
-      __SIPHON_FILE__*)
-        _SIPHON_LAST_FILE="${line#__SIPHON_FILE__}"
-        ;;
-      \[*|"")
-        ;;
-      *)
-        ;;
-    esac
-  done < "$FIFO"
-
-  wait "$_SIPHON_YTDLP_PID"
-  local rc=$?
-  _SIPHON_YTDLP_PID=""
-  rm -f "$FIFO"
-  if [ "$current_bar" = "1" ]; then printf '\n'; fi
-  return "$rc"
-}
-
-run_one() {
-  local url
-  url=$(ask_url) || return 1
-
-  local platform
-  platform=$(detect_platform "$url")
-
-  local parsed
-  if ! parsed=$(fetch_info "$url"); then
-    err "No pude obtener la información del vídeo."
-    printf '\n'
-    info "Sugerencias:"
-    printf '      yt-dlp --cookies-from-browser safari "%s"\n' "$url"
-    printf '      brew upgrade yt-dlp\n'
-    return 1
-  fi
-
-  local kind vtitle n3 n4
-  { IFS= read -r kind; IFS= read -r vtitle; IFS= read -r n3; IFS= read -r n4; } <<< "$parsed"
-
-  local duration heights count
-  if [ "$kind" = "playlist" ]; then
-    count="$n3"; duration=0; heights=""
-  else
-    duration="$n3"; heights="$n4"; count=1
-  fi
-
-  echo
-  rule
-  kv "Plataforma" "$platform"
-  if [ "$kind" = "playlist" ]; then
-    kv "Lista" "$(trunc "$vtitle" 55)"
-    kv "Vídeos" "$count"
-  else
-    kv "Título" "$(trunc "$vtitle" 55)"
-    kv "Duración" "$(fmt_dur "$duration")"
-    if [ -n "$heights" ]; then
-      kv "Calidades" "$(printf '%s' "$heights" | sed 's/,/p · /g')p"
+    if valid_url "$url"; then
+      printf '%s' "$url"
+      return 0
     fi
-  fi
-  rule
+    warn "URL no válida. Debe empezar por http:// o https:// y no tener espacios."
+  done
+}
 
-  local whole_playlist=0
-  if [ "$kind" = "playlist" ] && [ "$count" -gt 1 ]; then
-    if confirm "¿Descargar los $count elementos de la lista? [S/n]" "s"; then
-      whole_playlist=1
-    else
-      warn "Cancelado. Para un elemento suelto, pega su URL directa."
+# ---------------------------------------------------------------- selection --
+pick_mode() {
+  case "$MODE" in video|audio) printf '%s' "$MODE"; return 0 ;; esac
+  if [ "$ASSUME_YES" = "1" ]; then
+    printf 'video'
+    return 0
+  fi
+  local choice
+  choice=$(ask_menu "¿Vídeo o audio?" 1 "Vídeo" "Audio") || choice=1
+  if [ "$choice" = "2" ]; then MODE="audio"; else MODE="video"; fi
+  printf '%s' "$MODE"
+}
+
+pick_quality() {
+  local kind="$1" heights="$2"
+  if [ -n "$QUALITY" ]; then
+    printf '%s' "$QUALITY"
+    return 0
+  fi
+  if [ "$ASSUME_YES" = "1" ]; then
+    QUALITY="best"
+    printf 'best'
+    return 0
+  fi
+
+  local choice
+  if [ "$kind" = "video" ] && [ -n "$heights" ]; then
+    local -a opts vals HARRAY
+    local h first=1
+    IFS=',' read -r -a HARRAY <<< "$heights"
+    for h in "${HARRAY[@]}"; do
+      valid_number "$h" || continue
+      vals+=("$h")
+      if [ "$first" = "1" ]; then
+        opts+=("${h}p  (la mejor)")
+        first=0
+      else
+        opts+=("${h}p")
+      fi
+    done
+    if [ "${#opts[@]}" -gt 0 ]; then
+      choice=$(ask_menu "Calidad de vídeo:" 1 "${opts[@]}") || choice=1
+      QUALITY="${vals[$((choice - 1))]}"
+      printf '%s' "$QUALITY"
       return 0
     fi
   fi
 
-  local mode
-  mode=$(choose "¿Vídeo o audio?" "Vídeo" "Audio")
+  choice=$(ask_menu "Calidad de vídeo:" 1 \
+    "La mejor disponible" "1080p máx." "720p máx." "480p máx.") || choice=1
+  case "$choice" in
+    1) QUALITY="best" ;;
+    2) QUALITY="1080" ;;
+    3) QUALITY="720" ;;
+    4) QUALITY="480" ;;
+  esac
+  printf '%s' "$QUALITY"
+}
 
-  local -a args
-  args=( -P "$DEST" --continue --no-mtime --newline \
-         --no-simulate \
-         --progress \
-         --print "after_move:__SIPHON_FILE__%(filepath)s" \
-         --progress-template "download:__SIPHON_PROG__%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s" \
-         --no-warnings )
+pick_container() {
+  if [ -n "$CONTAINER" ]; then
+    printf '%s' "$CONTAINER"
+    return 0
+  fi
+  if [ "$ASSUME_YES" = "1" ]; then
+    CONTAINER="mp4"
+    printf 'mp4'
+    return 0
+  fi
+  local choice
+  choice=$(ask_menu "Contenedor:" 1 "MP4" "MKV") || choice=1
+  if [ "$choice" = "2" ]; then CONTAINER="mkv"; else CONTAINER="mp4"; fi
+  printf '%s' "$CONTAINER"
+}
 
-  if [ "$whole_playlist" = "1" ]; then
-    args+=( --yes-playlist -o "%(playlist_title)s/%(playlist_index)02d - %(title)s [%(id)s].%(ext)s" )
-  else
-    local out_tpl="%(title)s [%(id)s].%(ext)s"
-    local dry_args=( -P "$DEST" --no-warnings --print filename -o "$out_tpl" )
-    if [ "$mode" = "1" ]; then
-      dry_args+=( -f "$vf" --merge-output-format "$cont_ext" )
-    else
-      case "$af" in
-        1) dry_args+=( -x --audio-format mp3 ) ;;
-        2) dry_args+=( -x --audio-format wav ) ;;
-        3) dry_args+=( -x --audio-format m4a ) ;;
-      esac
-    fi
-    local target_path
-    target_path=$(yt-dlp "${dry_args[@]}" "$url" 2>/dev/null | head -n1)
-    if [ -n "$target_path" ] && [ -f "$target_path" ]; then
-      warn "El archivo ya existe: $(basename "$target_path")"
-      CHOOSE_DEFAULT="1"
-      local choice
-      choice=$(choose "¿Qué quieres hacer?" "Cancelar" "Descargar de nuevo y renombrar")
-      if [ "$choice" = "1" ]; then
-        return 0
-      else
-        out_tpl="${out_tpl%.*}_$(date +%Y%m%d_%H%M%S).${out_tpl##*.}"
-      fi
-    fi
-    args+=( --no-playlist -o "$out_tpl" )
+pick_subs() {
+  if [ -n "$SUBS" ]; then
+    printf '%s' "$SUBS"
+    return 0
+  fi
+  if [ "$ASSUME_YES" = "1" ]; then
+    SUBS="none"
+    printf 'none'
+    return 0
+  fi
+  local choice
+  choice=$(ask_menu "Subtítulos:" 1 \
+    "Sin subtítulos" \
+    "Español — incrustados" \
+    "Español — archivo .srt" \
+    "Inglés — incrustados" \
+    "Inglés — archivo .srt" \
+    "Español + Inglés — incrustados" \
+    "Español + Inglés — archivo .srt") || choice=1
+  case "$choice" in
+    1) SUBS="none" ;;
+    2) SUBS="es-embed" ;;
+    3) SUBS="es" ;;
+    4) SUBS="en-embed" ;;
+    5) SUBS="en" ;;
+    6) SUBS="both-embed" ;;
+    7) SUBS="both" ;;
+  esac
+  printf '%s' "$SUBS"
+}
+
+pick_audio_format() {
+  if [ -n "$AUDIO_FMT" ]; then
+    printf '%s' "$AUDIO_FMT"
+    return 0
+  fi
+  if [ "$ASSUME_YES" = "1" ]; then
+    AUDIO_FMT="mp3"
+    printf 'mp3'
+    return 0
+  fi
+  local choice
+  choice=$(ask_menu "Formato de audio:" 1 \
+    "MP3  (comprimido, universal)" \
+    "WAV  (sin compresión, ideal para edición)" \
+    "M4A  (AAC original)") || choice=1
+  case "$choice" in
+    1) AUDIO_FMT="mp3" ;;
+    2) AUDIO_FMT="wav" ;;
+    3) AUDIO_FMT="m4a" ;;
+  esac
+  printf '%s' "$AUDIO_FMT"
+}
+
+# ------------------------------------------------------------------- platform --
+detect_platform() {
+  case "$1" in
+    *youtube.com*|*youtu.be*)   printf 'YouTube' ;;
+    *instagram.com*)            printf 'Instagram' ;;
+    *tiktok.com*)               printf 'TikTok' ;;
+    *facebook.com*|*fb.watch*)  printf 'Facebook' ;;
+    *twitter.com*|*x.com*)      printf 'X' ;;
+    *reddit.com*)               printf 'Reddit' ;;
+    *vimeo.com*)                printf 'Vimeo' ;;
+    *twitch.tv*)                printf 'Twitch' ;;
+    *soundcloud.com*)           printf 'SoundCloud' ;;
+    *dailymotion.com*)          printf 'Dailymotion' ;;
+    *)                          printf 'Web' ;;
+  esac
+}
+
+vf_for_quality() {
+  case "$1" in
+    best) printf 'bv*+ba/b' ;;
+    *) printf 'bv*[height<=%s]+ba/b[height<=%s]/b' "$1" "$1" ;;
+  esac
+}
+
+quality_label() {
+  case "$1" in
+    best) printf 'Mejor disponible' ;;
+    *) printf '%sp máx.' "$1" ;;
+  esac
+}
+
+# --------------------------------------------------------------- build args --
+# --------------------------------------------------------------- progress UI --
+draw_bar() {
+  local pct="$1" speed="$2" eta="$3" item="$4" total="$5"
+  [ "$TERM_UI" = "1" ] || return 0
+
+  local width=30
+  local filled=$((pct * width / 100))
+  [ "$filled" -gt "$width" ] && filled=$width
+  local empty=$((width - filled))
+  local fp="" ep="" i=0
+
+  while [ "$i" -lt "$filled" ]; do fp="${fp}█"; i=$((i + 1)); done
+  i=0
+  while [ "$i" -lt "$empty" ]; do ep="${ep}░"; i=$((i + 1)); done
+
+  speed=${speed// /}
+  eta=${eta// /}
+  case "$speed" in ""|N/A*|Unknown*|*%*) speed="" ;; esac
+  case "$eta"   in ""|N/A*|Unknown*|*%*) eta=""   ;; esac
+
+  local prefix="" extra=""
+  if [ -n "$total" ] && [ "$total" != "0" ]; then
+    prefix="[$item/$total] "
+  fi
+  [ -n "$speed" ] && extra="  ·  $speed"
+  [ -n "$eta" ] && extra="$extra  ·  ETA $eta"
+
+  printf '\r\033[K    %s%s[%s%s%s%s]%s %3d%%%s' \
+    "$C_GREY" "$prefix" "$C_BLUE" "$fp" "$C_GREY" "$ep" "$C_RESET" \
+    "$pct" "$extra"
+}
+
+# ---------------------------------------------------------------- downloader --
+run_download() {
+  local url="$1"
+  shift
+  local -a dlargs=("$@")
+
+  _SIPHON_LAST_FILE=""
+  RUN_DOWNLOADED=0
+  RUN_SKIPPED=0
+  RUN_ERROR_COUNT=0
+  RUN_ERRORS=()
+
+  local fifo="$TMP_DIR/progress.fifo"
+  rm -f "$fifo"
+  if ! mkfifo "$fifo" 2>/dev/null; then
+    err "No pude crear el canal de progreso."
+    return 1
   fi
 
-  local label_alcance label_modo label_extra=""
-  if [ "$whole_playlist" = "1" ]; then
-    label_alcance="Lista completa ($count)"
-  else
-    label_alcance="Solo ese elemento"
-  fi
+  start_run_log
 
-  if [ "$mode" = "1" ]; then
-    local vf height_label=""
+  yt-dlp "${dlargs[@]}" "$url" > "$fifo" 2>&1 &
+  _SIPHON_YTDLP_PID=$!
 
-    if [ -n "$CFG_QUALITY" ]; then
-      case "$CFG_QUALITY" in
-        best) vf="bv*+ba/b"; height_label="Mejor disponible" ;;
-        1080) vf="bv*[height<=1080]+ba/b[height<=1080]"; height_label="1080p" ;;
-        720)  vf="bv*[height<=720]+ba/b[height<=720]";   height_label="720p" ;;
-        480)  vf="bv*[height<=480]+ba/b[height<=480]";   height_label="480p" ;;
-        *)    vf="bv*+ba/b"; height_label="Mejor disponible" ;;
-      esac
-      info "Calidad fijada por config: $CFG_QUALITY"
-    elif [ -n "$heights" ]; then
-      local -a HARR
-      IFS=',' read -ra HARR <<< "$heights"
-      if [ "${#HARR[@]}" -eq 1 ]; then
-        vf="bv*[height<=${HARR[0]}]+ba/b[height<=${HARR[0]}]"
-        height_label="${HARR[0]}p"
-        info "Calidad única disponible: ${HARR[0]}p"
-      else
-        local -a qopts=()
-        local first=1 h
-        for h in "${HARR[@]}"; do
-          if [ "$first" = "1" ]; then qopts+=("${h}p  (la mejor)"); first=0
-          else qopts+=("${h}p"); fi
-        done
-        local qsel
-        qsel=$(choose "Calidad de vídeo:" "${qopts[@]}")
-        local idx=1
-        for h in "${HARR[@]}"; do
-          if [ "$idx" = "$qsel" ]; then
-            vf="bv*[height<=$h]+ba/b[height<=$h]"
-            height_label="${h}p"
-            break
-          fi
-          idx=$((idx + 1))
-        done
-      fi
-    else
-      if [ "$platform" = "YouTube" ]; then
-        local qsel
-        qsel=$(choose "Calidad de vídeo:" \
-          "La mejor disponible" "1080p máx." "720p máx." "480p máx.")
-        case "$qsel" in
-          1) vf="bv*+ba/b"; height_label="Mejor disponible" ;;
-          2) vf="bv*[height<=1080]+ba/b[height<=1080]"; height_label="1080p" ;;
-          3) vf="bv*[height<=720]+ba/b[height<=720]"; height_label="720p" ;;
-          4) vf="bv*[height<=480]+ba/b[height<=480]"; height_label="480p" ;;
+  local line pct speed eta data rest item total
+  local last_pct=-1 current_bar=0
+  local cur_item="" cur_total=""
+  local saw_dest=0 saw_skip=0
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [ -n "$RUN_LOG" ] && printf '%s\n' "$line" >> "$RUN_LOG" 2>/dev/null
+
+    case "$line" in
+      __SIPHON_PROG__*)
+        data=${line#__SIPHON_PROG__}
+        pct=${data%%|*}
+        rest=${data#*|}
+        speed=${rest%%|*}
+        eta=${rest##*|}
+        pct=${pct//[!0-9.]/}
+        pct=${pct%%.*}
+        case "$pct" in ''|*[!0-9]*) continue ;; esac
+        [ "$pct" -gt 100 ] && pct=100
+        if [ "$pct" != "$last_pct" ]; then
+          draw_bar "$pct" "$speed" "$eta" "$cur_item" "$cur_total"
+          last_pct=$pct
+          current_bar=1
+        fi
+        ;;
+
+      *"[download] Downloading item "*)
+        if [ "$current_bar" = "1" ] && [ "$TERM_UI" = "1" ]; then printf '\n'; fi
+        data=${line#*Downloading item }
+        item=${data%% of *}
+        rest=${data#* of }
+        total=${rest%%[!0-9]*}
+        case "$item" in ''|*[!0-9]*) item="" ;; esac
+        case "$total" in ''|*[!0-9]*) total="" ;; esac
+        cur_item=$item
+        cur_total=$total
+        if [ -n "$item" ] && [ -n "$total" ]; then
+          printf '    %s▸%s Elemento %s%s%s de %s%s%s\n' \
+            "$C_BLUE" "$C_RESET" "$C_BOLD" "$item" "$C_RESET" "$C_BOLD" "$total" "$C_RESET"
+        else
+          printf '    %s▸%s Elemento de la lista\n' "$C_BLUE" "$C_RESET"
+        fi
+        saw_dest=0
+        saw_skip=0
+        last_pct=-1
+        current_bar=0
+        ;;
+
+      *"Destination:"*)
+        if [ "$current_bar" = "1" ] && [ "$TERM_UI" = "1" ]; then printf '\n'; fi
+        data=${line#*Destination: }
+        local fname="${data##*/}"
+        local label
+        case "$fname" in
+          *.m4a|*.mp3|*.opus|*.ogg|*.flac|*.wav) label="Audio" ;;
+          *.mp4|*.mkv|*.webm)                    label="Vídeo" ;;
+          *)                                     label="Stream" ;;
         esac
-      else
-        vf="bv*+ba/b"
-        height_label="Mejor disponible"
-      fi
-    fi
+        printf '    %s·%s %s %s%s%s\n' \
+          "$C_GREY" "$C_RESET" "$label" "$C_GREY" "$(trunc "$fname" 60)" "$C_RESET"
+        saw_dest=1
+        last_pct=-1
+        current_bar=0
+        ;;
 
-    local cont
-    cont=$(choose "Contenedor:" "MP4" "MKV")
-    local cont_ext
-    if [ "$cont" = "1" ]; then cont_ext="mp4"; else cont_ext="mkv"; fi
+      *"has already been downloaded"*)
+        if [ "$current_bar" = "1" ] && [ "$TERM_UI" = "1" ]; then printf '\n'; fi
+        data=${line%% has already*}
+        data=${data#*\] }
+        printf '    %s·%s Ya descargado %s%s%s\n' \
+          "$C_GREY" "$C_RESET" "$C_GREY" "$(trunc "${data##*/}" 60)" "$C_RESET"
+        RUN_SKIPPED=$((RUN_SKIPPED + 1))
+        saw_skip=1
+        last_pct=-1
+        current_bar=0
+        ;;
 
-    local sub
-    sub=$(choose "Subtítulos:" \
-      "Sin subtítulos" \
-      "Español — incrustados" \
-      "Español — archivo .srt" \
-      "Inglés — incrustados" \
-      "Inglés — archivo .srt" \
-      "Español + Inglés — incrustados" \
-      "Español + Inglés — archivo .srt")
+      *"has already been recorded in the archive"*)
+        if [ "$current_bar" = "1" ] && [ "$TERM_UI" = "1" ]; then printf '\n'; fi
+        printf '    %s·%s Ya completado anteriormente (archivo)\n' "$C_GREY" "$C_RESET"
+        RUN_SKIPPED=$((RUN_SKIPPED + 1))
+        saw_skip=1
+        last_pct=-1
+        current_bar=0
+        ;;
 
-    local sub_langs="" sub_embed=0 label_sub="Ninguno"
-    case "$sub" in
-      1) ;;
-      2) sub_langs="es.*,es"; sub_embed=1; label_sub="Español (incrustados)" ;;
-      3) sub_langs="es.*,es"; sub_embed=0; label_sub="Español (.srt)" ;;
-      4) sub_langs="en.*,en"; sub_embed=1; label_sub="Inglés (incrustados)" ;;
-      5) sub_langs="en.*,en"; sub_embed=0; label_sub="Inglés (.srt)" ;;
-      6) sub_langs="es.*,es,en.*,en"; sub_embed=1; label_sub="Español + Inglés (incrustados)" ;;
-      7) sub_langs="es.*,es,en.*,en"; sub_embed=0; label_sub="Español + Inglés (.srt)" ;;
+      *"Merger"*|*"Merging formats"*)
+        if [ "$current_bar" = "1" ] && [ "$TERM_UI" = "1" ]; then printf '\n'; fi
+        printf '    %s·%s Combinando pistas…\n' "$C_GREY" "$C_RESET"
+        last_pct=-1
+        current_bar=0
+        ;;
+
+      *"ERROR:"*)
+        if [ "$current_bar" = "1" ] && [ "$TERM_UI" = "1" ]; then printf '\n'; fi
+        printf '    %s%s%s\n' "$C_RED" "$(sanitize_line "$line")" "$C_RESET" >&2
+        RUN_ERROR_COUNT=$((RUN_ERROR_COUNT + 1))
+        if [ "${#RUN_ERRORS[@]}" -lt 20 ]; then
+          RUN_ERRORS+=("$(sanitize_line "$line")")
+        fi
+        last_pct=-1
+        current_bar=0
+        ;;
+
+      *"WARNING:"*)
+        if [ "$DEBUG" = "1" ]; then
+          if [ "$current_bar" = "1" ] && [ "$TERM_UI" = "1" ]; then printf '\n'; fi
+          printf '    %s%s%s\n' "$C_YELLOW" "$(sanitize_line "$line")" "$C_RESET" >&2
+          last_pct=-1
+          current_bar=0
+        fi
+        ;;
+
+      __SIPHON_FILE__*)
+        _SIPHON_LAST_FILE=${line#__SIPHON_FILE__}
+        if [ "$saw_dest" = "1" ]; then
+          RUN_DOWNLOADED=$((RUN_DOWNLOADED + 1))
+        elif [ "$saw_skip" = "0" ]; then
+          RUN_SKIPPED=$((RUN_SKIPPED + 1))
+        fi
+        saw_dest=0
+        saw_skip=0
+        if [ -n "$_SIPHON_LAST_FILE" ]; then
+          register_download "$url" "$_SIPHON_LAST_FILE"
+        fi
+        ;;
     esac
+  done < "$fifo"
 
-    if [ "$sub_embed" -eq 1 ] && [ "$sub" = "6" ] && [ "$cont_ext" = "mp4" ]; then
-      warn "MP4 solo admite una pista → cambio a MKV."
-      cont_ext="mkv"
-    fi
+  wait "$_SIPHON_YTDLP_PID"
+  local rc=$?
+  _SIPHON_YTDLP_PID=""
 
-    args+=( -f "$vf" --merge-output-format "$cont_ext" )
-    if [ "$cont_ext" = "mp4" ]; then args+=( -S "ext:mp4:m4a" ); fi
-    if [ -n "$sub_langs" ]; then
-      args+=( --write-subs --sub-langs "$sub_langs" --convert-subs srt )
-      if [ "$sub_embed" -eq 1 ]; then args+=( --embed-subs ); fi
-    fi
+  rm -f "$fifo"
+  if [ "$current_bar" = "1" ] && [ "$TERM_UI" = "1" ]; then printf '\n'; fi
+  return "$rc"
+}
 
-    label_modo="Vídeo"
-    label_extra="${height_label} · ${cont_ext} · Subtítulos: ${label_sub}"
-
-  else
-    local af
-    af=$(choose "Formato de audio:" \
-      "MP3  (comprimido, universal)" \
-      "WAV  (sin compresión, ideal para DaVinci)" \
-      "M4A  (AAC original)")
-
-    case "$af" in
-      1) args+=( -x --audio-format mp3 --audio-quality 0 ); label_extra="MP3 alta calidad" ;;
-      2) args+=( -x --audio-format wav --postprocessor-args "ffmpeg:-ar 48000 -ac 2" ); label_extra="WAV 48 kHz estéreo" ;;
-      3) args+=( -x --audio-format m4a ); label_extra="M4A (AAC)" ;;
-    esac
-    label_modo="Audio"
-  fi
-
+# ------------------------------------------------------------------- summary --
+show_plan() {
+  local platform="$1" title="$2" scope="$3" mode="$4" detail="$5"
   echo
   rule
   printf '  %sResumen%s\n' "$C_BOLD" "$C_RESET"
   rule
   kv "Plataforma" "$platform"
-  kv "Título" "$(trunc "$vtitle" 55)"
+  kv "Título" "$(trunc "$title" 60)"
   kv "Destino" "$DEST"
-  kv "Alcance" "$label_alcance"
-  kv "Modo" "$label_modo"
-  kv "Detalle" "$label_extra"
+  kv "Alcance" "$scope"
+  kv "Modo" "$mode"
+  kv "Detalle" "$detail"
+  local free_kb free_gb
+  free_kb=$(disk_free_kb "$DEST")
+  case "$free_kb" in
+    ''|*[!0-9]*) ;;
+    *) free_gb=$((free_kb / 1048576)); kv "Espacio libre" "${free_gb} GB" ;;
+  esac
   rule
+}
 
-  if ! confirm "¿Descargar ahora? [S/n]" "s"; then
-    warn "Cancelado."
+report_run_result() {
+  local rc="$1" context="$2"
+
+  if [ "$RUN_ERROR_COUNT" -gt 0 ]; then
+    echo
+    warn "$RUN_ERROR_COUNT error(es) durante la descarga."
+    local shown=0 msg
+    for msg in "${RUN_ERRORS[@]}"; do
+      [ "$shown" -ge 5 ] && break
+      printf '      %s%s%s\n' "$C_RED" "$(trunc "$msg" 100)" "$C_RESET" >&2
+      shown=$((shown + 1))
+    done
+    if [ "$RUN_ERROR_COUNT" -gt "$shown" ] && [ -n "${RUN_LOG:-}" ]; then
+      info "Detalle completo: $RUN_LOG"
+    fi
+
+    local errtxt
+    errtxt=$(printf '%s\n' "${RUN_ERRORS[@]}")
+    if grep -qiE 'sign in|not a bot|cookies' <<< "$errtxt"; then
+      printf '\n  %sYouTube pide autenticación.%s Arreglo recomendado:\n' "$C_BOLD" "$C_RESET"
+      printf '      siphon --cookies-from-browser safari "URL"\n'
+      printf '      %s(safari, chrome, firefox, edge o brave)%s\n' "$C_GREY" "$C_RESET"
+    fi
+    if grep -qiE 'HTTP Error 429|too many requests' <<< "$errtxt"; then
+      printf '\n  %sYouTube está limitando las peticiones.%s Prueba:\n' "$C_BOLD" "$C_RESET"
+      printf '      SIPHON_CONCURRENT_FRAGMENTS=1 SIPHON_SLEEP_INTERVAL=5 siphon ...\n'
+    fi
+    if grep -qiE 'HTTP Error 403|forbidden' <<< "$errtxt"; then
+      printf '\n  %sError 403.%s Actualiza yt-dlp y prueba cookies del navegador:\n' "$C_BOLD" "$C_RESET"
+      printf '      yt-dlp -U && siphon --cookies-from-browser safari "URL"\n'
+    fi
+  fi
+
+  if [ "$RUN_DOWNLOADED" -gt 0 ] || [ "$RUN_SKIPPED" -gt 0 ]; then
+    ok "Completados: $RUN_DOWNLOADED · Ya existentes: $RUN_SKIPPED"
+    [ -n "$_SIPHON_LAST_FILE" ] && kv "Último archivo" "$(trunc "$_SIPHON_LAST_FILE" 70)"
+  fi
+
+  if [ "$rc" -eq 0 ]; then
+    ok "Descarga completada"
+    notify "Siphon" "$context completado"
+    return 0
+  fi
+
+  if [ "$RUN_DOWNLOADED" -gt 0 ]; then
+    warn "La lista terminó con errores (código $rc). Los archivos correctos están guardados."
+    notify "Siphon" "$context con errores"
+    return 0
+  fi
+
+  err "yt-dlp terminó con código $rc"
+  notify "Siphon" "$context falló"
+  return 1
+}
+
+# --------------------------------------------------------------- one URL flow --
+process_url() {
+  local url="$1"
+  local platform
+  platform=$(detect_platform "$url")
+
+  if ! fetch_meta "$url"; then
+    err "No pude obtener la información del vídeo."
+    printf '\n'
+    info "Sugerencias:"
+    printf '      yt-dlp --cookies-from-browser safari "%s"\n' "$url"
+    printf '      yt-dlp -U\n'
+    return 1
+  fi
+
+  local kind="$META_KIND"
+  local title="$META_TITLE"
+  local count="$META_COUNT"
+  local duration="$META_DURATION"
+  local total_duration="$META_TOTAL_DURATION"
+  local heights="$META_HEIGHTS"
+
+  [ "$kind" = "playlist" ] && [ "$count" -le 1 ] && kind="video"
+
+  local whole_playlist=0
+  if [ "$kind" = "playlist" ] && [ "$count" -gt 1 ]; then
+    echo
+    rule
+    kv "Plataforma" "$platform"
+    kv "Lista" "$(trunc "$title" 60)"
+    kv "Vídeos" "$count"
+    [ "$total_duration" -gt 0 ] && kv "Duración total" "$(fmt_dur "$total_duration")"
+    rule
+
+    if [ "$ASSUME_YES" = "1" ]; then
+      whole_playlist=1
+    else
+      local scope_choice
+      scope_choice=$(ask_menu "¿Qué quieres descargar?" 1 \
+        "La lista completa ($count vídeos)" \
+        "Solo este vídeo" \
+        "Cancelar") || scope_choice=3
+      case "$scope_choice" in
+        1) whole_playlist=1 ;;
+        2)
+          case "$url" in
+            *v=*) : ;;
+            *)
+              warn "Esa URL es una lista pura; no contiene un vídeo suelto."
+              return 0
+              ;;
+          esac
+          ;;
+        *) return 0 ;;
+      esac
+    fi
+  else
+    echo
+    rule
+    kv "Plataforma" "$platform"
+    kv "Título" "$(trunc "$title" 60)"
+    kv "Duración" "$(fmt_dur "$duration")"
+    [ -n "$heights" ] && kv "Calidades" "$(printf '%s' "$heights" | sed 's/,/p · /g')p"
+    rule
+  fi
+
+  local mode
+  mode=$(pick_mode)
+
+  local -a args
+  local -a common
+  common=(
+    -P "$DEST"
+    --ignore-config
+    --continue
+    --no-mtime
+    --no-overwrites
+    --newline
+    --no-simulate
+    --no-quiet
+    --progress
+    --socket-timeout 30
+    --retries "$RETRIES"
+    --fragment-retries "$RETRIES"
+    --extractor-retries 5
+    --file-access-retries 5
+    --retry-sleep "linear=2:15:3"
+    --concurrent-fragments "$FRAGMENTS"
+    --trim-filenames 180
+    --print "after_move:__SIPHON_FILE__%(filepath)s"
+    --progress-template "download:__SIPHON_PROG__%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"
+  )
+  [ "$DEBUG" = "1" ] || common+=( --no-warnings )
+  [ -n "$COOKIES_BROWSER" ] && common+=( --cookies-from-browser "$COOKIES_BROWSER" )
+  [ -n "$COOKIES_FILE" ] && common+=( --cookies "$COOKIES_FILE" )
+  [ -n "$LIMIT_RATE" ] && common+=( --limit-rate "$LIMIT_RATE" )
+  [ -n "$THROTTLED_RATE" ] && common+=( --throttled-rate "$THROTTLED_RATE" )
+  [ -n "$EXTRACTOR_ARGS" ] && common+=( --extractor-args "$EXTRACTOR_ARGS" )
+
+  args=("${common[@]}")
+
+  local archive_path="" use_archive=0
+  case "$ARCHIVE_OPT" in
+    off|no|none|0) use_archive=0 ;;
+    auto|"") use_archive=1 ;;
+    *) use_archive=1; archive_path="$ARCHIVE_OPT" ;;
+  esac
+  if [ "$use_archive" = "1" ] && [ "$kind" != "playlist" ] && [ "$BATCH_MODE" != "1" ]; then
+    use_archive=0
+  fi
+  [ -n "$archive_path" ] || archive_path="$DEST/.siphon-archive.txt"
+
+  local label_scope label_mode label_detail=""
+  local quality container subs audio_fmt
+
+  if [ "$mode" = "video" ]; then
+    quality=$(pick_quality "$kind" "$heights")
+    container=$(pick_container)
+    subs=$(pick_subs)
+
+    local vf
+    vf=$(vf_for_quality "$quality")
+    args+=( -f "$vf" --merge-output-format "$container" )
+    [ "$container" = "mp4" ] && args+=( -S "ext:mp4:m4a" )
+
+    local sub_langs="" sub_embed=0 label_sub="Ninguno"
+    case "$subs" in
+      es)        sub_langs="es.*,es"; label_sub="Español (.srt)" ;;
+      es-embed)  sub_langs="es.*,es"; sub_embed=1; label_sub="Español (incrustados)" ;;
+      en)        sub_langs="en.*,en"; label_sub="Inglés (.srt)" ;;
+      en-embed)  sub_langs="en.*,en"; sub_embed=1; label_sub="Inglés (incrustados)" ;;
+      both)      sub_langs="es.*,es,en.*,en"; label_sub="Español + Inglés (.srt)" ;;
+      both-embed) sub_langs="es.*,es,en.*,en"; sub_embed=1; label_sub="Español + Inglés (incrustados)" ;;
+      *) ;;
+    esac
+
+    if [ "$sub_embed" -eq 1 ] && [ "$subs" = "both-embed" ] && [ "$container" = "mp4" ]; then
+      warn "MP4 no admite dos pistas de subtítulos; usando MKV."
+      container="mkv"
+      args=( "${common[@]}" )
+      args+=( -f "$vf" --merge-output-format "$container" )
+    fi
+
+    if [ -n "$sub_langs" ]; then
+      args+=( --write-subs --sub-langs "$sub_langs" --convert-subs srt )
+      [ "$sub_embed" -eq 1 ] && args+=( --embed-subs )
+    fi
+
+    label_mode="Vídeo"
+    label_detail="$(quality_label "$quality") · ${container} · Subtítulos: ${label_sub}"
+  else
+    audio_fmt=$(pick_audio_format)
+    case "$audio_fmt" in
+      mp3) args+=( -x --audio-format mp3 --audio-quality 0 ); label_detail="MP3 alta calidad" ;;
+      wav) args+=( -x --audio-format wav --postprocessor-args "ffmpeg:-ar 48000 -ac 2" ); label_detail="WAV 48 kHz estéreo" ;;
+      m4a) args+=( -x --audio-format m4a ); label_detail="M4A (AAC)" ;;
+    esac
+    label_mode="Audio"
+    CONTAINER="${CONTAINER:-mp4}"
+  fi
+
+  if [ "$whole_playlist" = "1" ]; then
+    args+=( --yes-playlist --output "$PLAYLIST_TPL" --ignore-errors --no-abort-on-error )
+    args+=( --sleep-interval "$SLEEP_INTERVAL" --max-sleep-interval "$MAX_SLEEP_INTERVAL" )
+    [ -n "$PLAYLIST_ITEMS" ] && args+=( --playlist-items "$PLAYLIST_ITEMS" )
+    label_scope="Lista completa ($count)"
+  else
+    args+=( --no-playlist --output "$SINGLE_TPL" )
+    label_scope="Solo ese elemento"
+  fi
+
+  if [ "$use_archive" = "1" ]; then
+    mkdir -p "$(dirname "$archive_path")" 2>/dev/null || true
+    args+=( --download-archive "$archive_path" )
+    label_detail="$label_detail · Reanudable"
+  fi
+
+  local estimate_quality="${quality:-${QUALITY:-best}}"
+  [ "$mode" = "audio" ] && estimate_quality="audio"
+
+  if [ "$total_duration" -gt 0 ]; then
+    label_detail="$label_detail · ~$(estimate_human "$total_duration" "$estimate_quality")"
+  fi
+
+  show_plan "$platform" "$title" "$label_scope" "$label_mode" "$label_detail"
+
+  if ! check_disk_space "$total_duration" "$estimate_quality"; then
+    return 1
+  fi
+
+  if [ "$ASSUME_YES" != "1" ] && [ "$BATCH_MODE" != "1" ] && [ "$DRY_RUN" != "1" ]; then
+    if ! confirm "¿Descargar ahora? [S/n]" "s"; then
+      warn "Cancelado."
+      return 0
+    fi
+  fi
+
+  if [ "$DRY_RUN" = "1" ]; then
+    echo
+    info "Comando (dry-run):"
+    printf '    yt-dlp'
+    local arg
+    for arg in "${args[@]}" "$url"; do
+      printf ' %q' "$arg"
+    done
+    printf '\n'
     return 0
   fi
 
   echo
+  acquire_lock
   run_download "$url" "${args[@]}"
   local rc=$?
+  release_lock
+  TOTAL_OK=$((TOTAL_OK + RUN_DOWNLOADED))
+  TOTAL_SKIPPED=$((TOTAL_SKIPPED + RUN_SKIPPED))
 
-  echo
-  if [ "$rc" -eq 0 ]; then
-    ok "Descarga completada"
-    if [ -n "$_SIPHON_LAST_FILE" ]; then
-      kv "Guardado en" "$_SIPHON_LAST_FILE"
-      log_download "$url" "$_SIPHON_LAST_FILE"
-      notify "Siphon" "Descarga completada: $(basename "$_SIPHON_LAST_FILE")"
-    fi
-    open_folder "$DEST"
-  else
-    err "yt-dlp terminó con código $rc"
-    printf '\n'
-    info "Sugerencias:"
-    printf '      yt-dlp --cookies-from-browser safari "%s"\n' "$url"
-    printf '      brew upgrade yt-dlp\n'
-  fi
+  report_run_result "$rc" "$(trunc "$title" 40)"
   return "$rc"
 }
 
+# --------------------------------------------------------------------- batch --
 batch_mode() {
   local file="$1"
 
-  if [ ! -f "$file" ]; then
-    err "No existe el archivo: $file"
-    exit 1
+  if [ "$file" = "-" ]; then
+    while IFS= read -r raw || [ -n "$raw" ]; do
+      raw=${raw%$'\r'}
+      raw=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      case "$raw" in
+        ''|'#'*) continue ;;
+      esac
+      if valid_url "$raw"; then
+        URLS+=("$raw")
+      else
+        warn "Ignorada (no es URL): $(trunc "$raw" 60)"
+      fi
+    done < /dev/stdin
+  else
+    if [ ! -f "$file" ]; then
+      err "No existe el archivo: $file"
+      return 1
+    fi
+    local raw
+    while IFS= read -r raw || [ -n "$raw" ]; do
+      raw=${raw%$'\r'}
+      raw=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      case "$raw" in
+        ''|'#'*) continue ;;
+      esac
+      if valid_url "$raw"; then
+        URLS+=("$raw")
+      else
+        warn "Ignorada (no es URL): $(trunc "$raw" 60)"
+      fi
+    done < "$file"
   fi
 
-  local -a urls=()
-  local raw
-  while IFS= read -r raw || [ -n "$raw" ]; do
-    raw="$(printf '%s' "$raw" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    case "$raw" in
-      ''|'#'*) continue ;;
-      http://*|https://*) urls+=("$raw") ;;
-      *) warn "Ignorada (no es URL): $(trunc "$raw" 60)" ;;
-    esac
-  done < "$file"
-
-  local total=${#urls[@]}
+  local total=${#URLS[@]}
   if [ "$total" -eq 0 ]; then
     err "El archivo no contiene URLs válidas."
-    exit 1
+    return 1
   fi
+
+  BATCH_MODE=1
 
   echo
   rule
   kv "Modo" "Batch"
-  kv "Archivo" "$(trunc "$file" 55)"
+  [ "$file" = "-" ] && kv "Origen" "stdin" || kv "Archivo" "$(trunc "$file" 60)"
   kv "URLs" "$total"
   kv "Destino" "$DEST"
   rule
 
-  local mode
-  mode=$(choose "¿Vídeo o audio?" "Vídeo" "Audio")
-
-  local -a args
-  args=( -P "$DEST" --continue --no-mtime --newline \
-         --no-simulate \
-         --progress \
-         --print "after_move:__SIPHON_FILE__%(filepath)s" \
-         --progress-template "download:__SIPHON_PROG__%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s" \
-         --no-warnings --no-playlist -o "%(title)s [%(id)s].%(ext)s" )
-
-  local label_modo
-  if [ "$mode" = "1" ]; then
-    local qsel vf cont cont_ext
-    qsel=$(choose "Calidad máxima:" "La mejor disponible" "1080p" "720p" "480p")
-    case "$qsel" in
-      1) vf="bv*+ba/b" ;;
-      2) vf="bv*[height<=1080]+ba/b[height<=1080]" ;;
-      3) vf="bv*[height<=720]+ba/b[height<=720]" ;;
-      4) vf="bv*[height<=480]+ba/b[height<=480]" ;;
-    esac
-    cont=$(choose "Contenedor:" "MP4" "MKV")
-    if [ "$cont" = "1" ]; then cont_ext="mp4"; else cont_ext="mkv"; fi
-    args+=( -f "$vf" --merge-output-format "$cont_ext" )
-    if [ "$cont_ext" = "mp4" ]; then args+=( -S "ext:mp4:m4a" ); fi
-    label_modo="Vídeo · ${cont_ext}"
+  MODE=$(pick_mode)
+  if [ "$MODE" = "video" ]; then
+    QUALITY=$(pick_quality playlist "")
+    CONTAINER=$(pick_container)
+    SUBS=$(pick_subs)
   else
-    local af
-    af=$(choose "Formato de audio:" \
-      "MP3  (comprimido, universal)" \
-      "WAV  (sin compresión, ideal para DaVinci)" \
-      "M4A  (AAC original)")
-    case "$af" in
-      1) args+=( -x --audio-format mp3 --audio-quality 0 ); label_modo="Audio · MP3" ;;
-      2) args+=( -x --audio-format wav --postprocessor-args "ffmpeg:-ar 48000 -ac 2" ); label_modo="Audio · WAV 48 kHz" ;;
-      3) args+=( -x --audio-format m4a ); label_modo="Audio · M4A" ;;
-    esac
+    AUDIO_FMT=$(pick_audio_format)
   fi
+
+  local mode_label
+  if [ "$MODE" = "video" ]; then
+    mode_label="Vídeo · $(quality_label "$QUALITY") · $CONTAINER"
+  else
+    mode_label="Audio · $AUDIO_FMT"
+  fi
+
+  show_plan "$(trunc "$file" 30)" "Batch de $total URLs" "Todas las URLs" "$mode_label" "Archivo de lote"
 
   if ! confirm "¿Descargar las $total URLs? [S/n]" "s"; then
     warn "Cancelado."
-    exit 0
+    return 0
   fi
 
-  local ok_count=0 fail_count=0 i=1 url
-  local -a failed=()
-
-  echo
-  rule
-  for url in "${urls[@]}"; do
+  local i=1 url rc
+  for url in "${URLS[@]}"; do
     printf '\n  %s[%d/%d]%s %s%s%s\n' \
-      "$C_BLUE" "$i" "$total" "$C_RESET" "$C_GREY" "$(trunc "$url" 60)" "$C_RESET"
-    if run_download "$url" "${args[@]}"; then
-      ok_count=$((ok_count + 1))
-      if [ -n "$_SIPHON_LAST_FILE" ]; then
-        log_download "$url" "$_SIPHON_LAST_FILE"
-      fi
-    else
-      fail_count=$((fail_count + 1))
-      failed+=("$url")
+      "$C_BLUE" "$i" "$total" "$C_RESET" "$C_GREY" "$(trunc "$url" 70)" "$C_RESET"
+    process_url "$url"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      TOTAL_FAILED=$((TOTAL_FAILED + 1))
+      warn "Falló: $(trunc "$url" 70)"
     fi
     i=$((i + 1))
   done
@@ -737,203 +1500,558 @@ batch_mode() {
   rule
   printf '  %sResumen final%s\n' "$C_BOLD" "$C_RESET"
   rule
-  kv "Modo" "$label_modo"
-  kv "Completadas" "$ok_count / $total"
-  kv "Fallidas" "$fail_count / $total"
-  if [ "$fail_count" -gt 0 ]; then
-    printf '\n  %sURLs fallidas:%s\n' "$C_BOLD" "$C_RESET"
-    for url in "${failed[@]}"; do
-      printf '    %s·%s %s\n' "$C_RED" "$C_RESET" "$(trunc "$url" 70)"
-    done
-  fi
+  kv "Completados" "$TOTAL_OK"
+  kv "Ya existentes" "$TOTAL_SKIPPED"
+  kv "URLs con error" "$TOTAL_FAILED"
   rule
 
-  if [ "$fail_count" -eq 0 ]; then
-    ok "Todas las descargas completadas"
-    notify "Siphon" "$ok_count vídeos descargados"
+  if [ "$TOTAL_FAILED" -eq 0 ]; then
+    ok "Todas las descargas terminaron correctamente"
+    notify "Siphon" "$TOTAL_OK archivos descargados"
     open_folder "$DEST"
-  else
-    warn "$fail_count de $total fallaron"
-    notify "Siphon" "$ok_count de $total completados"
+    return 0
   fi
+
+  warn "$TOTAL_FAILED de $total URLs terminaron con errores"
+  notify "Siphon" "$TOTAL_OK completados, $TOTAL_FAILED con error"
+  return 1
 }
 
+# -------------------------------------------------------------------- config --
 expand_tilde() {
-  case "$DEST" in
+  case "${DEST:-}" in
     \~) DEST="$HOME" ;;
     \~/*) DEST="$HOME/${DEST:2}" ;;
+  esac
+  case "${COOKIES_FILE:-}" in
+    \~/*) COOKIES_FILE="$HOME/${COOKIES_FILE:2}" ;;
+  esac
+  case "${ARCHIVE_OPT:-}" in
+    auto|off|"") ;;
+    \~/*) ARCHIVE_OPT="$HOME/${ARCHIVE_OPT:2}" ;;
   esac
 }
 
 load_config() {
-  local f="$HOME/.siphonrc"
-  [ -f "$f" ] || return 0
-  local line k v
+  local file="$HOME/.siphonrc"
+  [ -f "$file" ] || return 0
+  local line key value
   while IFS= read -r line || [ -n "$line" ]; do
-    line="$(printf '%s' "$line" | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//')"
+    line=${line%$'\r'}
+    line=$(printf '%s' "$line" | sed 's/#.*//;s/^[[:space:]]*//;s/[[:space:]]*$//')
     [ -z "$line" ] && continue
     case "$line" in *=*) ;; *) continue ;; esac
-    k="${line%%=*}"; v="${line#*=}"
-    k="$(printf '%s' "$k" | tr -d '[:space:]')"
-    v="$(printf '%s' "$v" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    case "$k" in
-      dest) [ -z "${SIPHON_DEST:-}" ] && DEST="$v" ;;
-      mode) CFG_MODE="$v" ;;
-      quality) CFG_QUALITY="$v" ;;
-      container) CFG_CONTAINER="$v" ;;
-      subs) CFG_SUBS="$v" ;;
-      audio_format) CFG_AUDIO_FMT="$v" ;;
+    key=${line%%=*}
+    value=${line#*=}
+    key=$(printf '%s' "$key" | tr -d '[:space:]')
+    value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    value=${value#\"}; value=${value%\"}
+    value=${value#\'}; value=${value%\'}
+
+    case "$key" in
+      dest)           [ -z "$DEST" ] && DEST="$value" ;;
+      mode)           [ -z "$MODE" ] && MODE="$value" ;;
+      quality)        [ -z "$QUALITY" ] && QUALITY="$value" ;;
+      container)      [ -z "$CONTAINER" ] && CONTAINER="$value" ;;
+      subs)           [ -z "$SUBS" ] && SUBS="$value" ;;
+      audio_format)   [ -z "$AUDIO_FMT" ] && AUDIO_FMT="$value" ;;
+      cookies_from_browser) [ -z "$COOKIES_BROWSER" ] && COOKIES_BROWSER="$value" ;;
+      cookies)        [ -z "$COOKIES_FILE" ] && COOKIES_FILE="$value" ;;
+      archive)        [ "$ARCHIVE_OPT" = "auto" ] && ARCHIVE_OPT="$value" ;;
+      retries)        [ "$RETRIES" = "15" ] && RETRIES="$value" ;;
+      concurrent_fragments) [ "$FRAGMENTS" = "4" ] && FRAGMENTS="$value" ;;
+      sleep_interval) [ "$SLEEP_INTERVAL" = "2" ] && SLEEP_INTERVAL="$value" ;;
+      max_sleep_interval) [ "$MAX_SLEEP_INTERVAL" = "6" ] && MAX_SLEEP_INTERVAL="$value" ;;
+      limit_rate)     [ -z "$LIMIT_RATE" ] && LIMIT_RATE="$value" ;;
+      throttled_rate) [ "$THROTTLED_RATE" = "100K" ] && THROTTLED_RATE="$value" ;;
+      extractor_args) [ -z "$EXTRACTOR_ARGS" ] && EXTRACTOR_ARGS="$value" ;;
+      notify)         [ "$NOTIFY" = "1" ] && NOTIFY="$value" ;;
+      open_folder)    [ "$OPEN_FOLDER" = "1" ] && OPEN_FOLDER="$value" ;;
     esac
-  done < "$f"
+  done < "$file"
 }
 
-update_siphon() {
-  local remote_url="https://raw.githubusercontent.com/storm2801/siphon/main/siphon"
-  local remote_version=""
-  info "Comprobando actualizaciones..."
-  local attempt
-  for attempt in 1 2 3 4 5; do
-    remote_version="$(curl -fsSL --retry 2 --retry-delay 1 --max-time 15 "$remote_url" 2>/dev/null | grep -m1 '^VERSION=' | cut -d'"' -f2)"
-    if [ -n "$remote_version" ]; then
-      break
-    fi
-    if [ "$attempt" -lt 5 ]; then
-      printf "  %s!%s  Intento %d/5 fallo, reintentando...\n" "$C_YELLOW" "$C_RESET" "$attempt"
-      sleep 3
-    fi
-  done
-  if [ -z "$remote_version" ]; then
-    err "No pude contactar con GitHub tras 5 intentos"
-    info "Comprueba tu conexion o intentalo mas tarde"
-    return 1
+validate_config() {
+  if [ -n "$MODE" ]; then
+    MODE=$(normalize_mode "$MODE") || { err "Configuración inválida: mode=$MODE"; return 1; }
   fi
-  if [ "$remote_version" = "$VERSION" ]; then
-    ok "Ya tienes la última versión ($VERSION)"
-    return 0
+  if [ -n "$CONTAINER" ]; then
+    CONTAINER=$(normalize_container "$CONTAINER") || { err "Configuración inválida: container=$CONTAINER"; return 1; }
   fi
-  info "Nueva versión disponible: $remote_version (actual: $VERSION)"
-  if ! confirm "¿Actualizar ahora? [S/n]" "s"; then
-    warn "Cancelado."
-    return 0
+  if [ -n "$QUALITY" ]; then
+    QUALITY=$(normalize_quality "$QUALITY") || { err "Configuración inválida: quality=$QUALITY"; return 1; }
   fi
-  local target="$HOME/bin/siphon"
-  if [ ! -w "$(dirname "$target")" ]; then
-    err "Sin permisos para escribir en $(dirname "$target")"
-    return 1
+  if [ -n "$SUBS" ]; then
+    SUBS=$(normalize_subs "$SUBS") || { err "Configuración inválida: subs=$SUBS"; return 1; }
   fi
-  if curl -fsSL "$remote_url" -o "$target.tmp" 2>/dev/null && chmod +x "$target.tmp"; then
-    mv "$target.tmp" "$target"
-    ok "Actualizado a $remote_version"
-    info "Reinicia siphon para usar la nueva versión"
-  else
-    err "Error descargando la actualización"
-    rm -f "$target.tmp"
-    return 1
+  if [ -n "$AUDIO_FMT" ]; then
+    AUDIO_FMT=$(normalize_audio "$AUDIO_FMT") || { err "Configuración inválida: audio_format=$AUDIO_FMT"; return 1; }
   fi
+  valid_number "$RETRIES" || RETRIES=15
+  valid_number "$FRAGMENTS" || FRAGMENTS=4
+  valid_number "$SLEEP_INTERVAL" || SLEEP_INTERVAL=2
+  valid_number "$MAX_SLEEP_INTERVAL" || MAX_SLEEP_INTERVAL=6
+  [ "$RETRIES" -lt 1 ] && RETRIES=1
+  [ "$FRAGMENTS" -lt 1 ] && FRAGMENTS=1
+  return 0
 }
 
 init_config() {
-  local f="$HOME/.siphonrc"
-  if [ -f "$f" ]; then
-    warn "$f ya existe. Borralo primero si quieres regenerarlo."
+  local file="$HOME/.siphonrc"
+  if [ -f "$file" ]; then
+    warn "$file ya existe. Bórralo primero si quieres regenerarlo."
     return 1
   fi
-  cat > "$f" << 'RC_EOF'
+  cat > "$file" <<'RC_EOF'
 # ~/.siphonrc — Siphon preferences
-# All keys optional. Comment or delete a line to be asked at runtime.
+#
+# Every key is optional. Comment or remove a line to be asked at runtime.
+# Values shown below are examples.
+
+# Download folder (supports ~)
 # dest=~/Downloads
-# mode=1
-# container=1
-# subs=1
-# audio_format=1
+
+# video | audio  (or 1 | 2)
+# mode=video
+
+# best | 2160 | 1440 | 1080 | 720 | 480 | 360
 # quality=best
+
+# mp4 | mkv  (or 1 | 2)
+# container=mp4
+
+# none | es | es-embed | en | en-embed | both | both-embed
+# subs=none
+
+# mp3 | wav | m4a  (or 1 | 2 | 3)
+# audio_format=mp3
+
+# Reuse browser cookies when YouTube asks for sign-in (safari|chrome|firefox|edge|brave)
+# cookies_from_browser=safari
+
+# Netscape cookies.txt file (alternative to cookies_from_browser)
+# cookies=~/cookies.txt
+
+# Playlist resume file: auto | off | /path/to/archive.txt
+# archive=auto
+
+# Network resilience
+# retries=15
+# concurrent_fragments=4
+# sleep_interval=2
+# max_sleep_interval=6
+# limit_rate=5M
+# throttled_rate=100K
+# extractor_args=youtube:player_client=default
+
+# Interface
+# notify=1
+# open_folder=1
 RC_EOF
-  ok "Configuracion de ejemplo creada en $f"
+  chmod 600 "$file" 2>/dev/null || true
+  ok "Configuración de ejemplo creada en $file"
 }
 
 show_config() {
-  echo; rule
-  printf '  %sConfiguracion efectiva%s\n' "$C_BOLD" "$C_RESET"
+  echo
+  rule
+  printf '  %sConfiguración efectiva%s\n' "$C_BOLD" "$C_RESET"
   rule
   kv "dest" "$DEST"
-  kv "mode" "${CFG_MODE:-<preguntar>}"
-  kv "quality" "${CFG_QUALITY:-<preguntar>}"
-  kv "container" "${CFG_CONTAINER:-<preguntar>}"
-  kv "subs" "${CFG_SUBS:-<preguntar>}"
-  kv "audio_format" "${CFG_AUDIO_FMT:-<preguntar>}"
+  kv "mode" "${MODE:-<preguntar>}"
+  kv "quality" "${QUALITY:-<preguntar>}"
+  kv "container" "${CONTAINER:-<preguntar>}"
+  kv "subs" "${SUBS:-<preguntar>}"
+  kv "audio_format" "${AUDIO_FMT:-<preguntar>}"
+  kv "archive" "${ARCHIVE_OPT:-auto}"
+  kv "retries" "$RETRIES"
+  kv "concurrent_fragments" "$FRAGMENTS"
+  kv "sleep_interval" "$SLEEP_INTERVAL"
+  kv "throttled_rate" "${THROTTLED_RATE:-off}"
+  kv "cookies_from_browser" "${COOKIES_BROWSER:-<ninguno>}"
+  kv "cookies" "${COOKIES_FILE:-<ninguno>}"
+  kv "state_dir" "$STATE_DIR"
   rule
   if [ -f "$HOME/.siphonrc" ]; then
     info "Fuente: $HOME/.siphonrc"
   else
     info "Fuente: ninguna (crea una con: siphon --init)"
   fi
+  if command -v yt-dlp >/dev/null 2>&1; then
+    info "yt-dlp: $(yt-dlp --version 2>/dev/null || printf 'desconocida')"
+  else
+    info "yt-dlp: no instalado"
+  fi
   echo
 }
 
+# --------------------------------------------------------------------- doctor --
+doctor() {
+  echo
+  rule
+  printf '  %sSiphon doctor%s\n' "$C_BOLD" "$C_RESET"
+  rule
+  kv "Siphon" "$VERSION"
+  kv "Sistema" "$OS"
+  kv "Bash" "${BASH_VERSION:-desconocida}"
+  kv "Destino" "$DEST"
+  kv "Estado" "$STATE_DIR"
+
+  local cmd version
+  for cmd in yt-dlp ffmpeg ffprobe python3 curl; do
+    if command -v "$cmd" >/dev/null 2>&1; then
+      version=$("$cmd" --version 2>/dev/null | head -n 1 | cut -c1-60)
+      kv "$cmd" "${version:-instalado}"
+    else
+      kv "$cmd" "no instalado"
+    fi
+  done
+
+  local free_kb
+  free_kb=$(disk_free_kb "$DEST")
+  case "$free_kb" in
+    ''|*[!0-9]*) ;;
+    *) kv "Espacio libre" "$(fmt_gb "$free_kb")" ;;
+  esac
+
+  if [ -f "$DEST/.siphon-archive.txt" ]; then
+    kv "Archivo" "$(wc -l < "$DEST/.siphon-archive.txt" | tr -d '[:space:]') entradas"
+  fi
+  if [ -f "$HOME/.siphonrc" ]; then
+    kv "Config" "$HOME/.siphonrc"
+  else
+    kv "Config" "no creada"
+  fi
+  rule
+  echo
+}
+
+# --------------------------------------------------------------------- update --
+update_siphon() {
+  local remote_url="$RAW_BASE/siphon"
+  local remote_version="" target tmp
+
+  info "Comprobando actualizaciones…"
+  local attempt
+  for attempt in 1 2 3; do
+    remote_version=$(curl -fsSL --retry 2 --retry-delay 1 --max-time 20 "$remote_url" 2>/dev/null \
+      | grep -m1 '^VERSION=' | cut -d'"' -f2)
+    [ -n "$remote_version" ] && break
+    [ "$attempt" -lt 3 ] && sleep 2
+  done
+
+  if [ -z "$remote_version" ]; then
+    err "No pude contactar con GitHub."
+    return 1
+  fi
+
+  if [ "$remote_version" = "$VERSION" ]; then
+    ok "Ya tienes la última versión ($VERSION)"
+    return 0
+  fi
+
+  info "Nueva versión disponible: $remote_version (actual: $VERSION)"
+  if ! confirm "¿Actualizar ahora? [S/n]" "s"; then
+    warn "Cancelado."
+    return 0
+  fi
+
+  target="${SIPHON_INSTALL_PATH:-$HOME/bin/siphon}"
+  if ! mkdir -p "$(dirname "$target")" 2>/dev/null; then
+    err "No puedo crear $(dirname "$target")"
+    return 1
+  fi
+  if [ ! -w "$(dirname "$target")" ]; then
+    err "Sin permisos para escribir en $(dirname "$target")"
+    return 1
+  fi
+
+  tmp="$TMP_DIR/siphon.update"
+  if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 60 "$remote_url" -o "$tmp" 2>/dev/null; then
+    err "Error descargando la actualización."
+    return 1
+  fi
+  if ! bash -n "$tmp" 2>/dev/null; then
+    err "La actualización descargada no es un script válido. Abortado."
+    return 1
+  fi
+  if ! grep -q '^#!.*bash' < <(head -n 1 "$tmp"); then
+    err "La actualización descargada no tiene un shebang válido. Abortado."
+    return 1
+  fi
+  chmod 755 "$tmp"
+  if ! mv -f "$tmp" "$target" 2>/dev/null; then
+    err "No pude reemplazar $target"
+    return 1
+  fi
+  ok "Actualizado a $remote_version"
+  info "Reinicia siphon para usar la nueva versión."
+}
+
+# ---------------------------------------------------------------------- usage --
 usage() {
   cat <<EOF
-siphon ${VERSION} — a clean terminal downloader
+siphon ${VERSION} — descargador de medios para la terminal
 
-Plataformas soportadas (vía yt-dlp):
-  YouTube, Instagram, TikTok, Facebook, X (Twitter),
-  Reddit, Vimeo, Twitch, SoundCloud, Dailymotion y más.
+USO
+  siphon [opciones] [URL...]
+  siphon --batch ARCHIVO
+  siphon --batch - < urls.txt
 
-Uso:
-  siphon                Inicia el descargador interactivo
-  siphon --update       Busca y aplica actualizaciones
-  siphon --batch FILE   Descarga URLs de un archivo
-  siphon --init         Crea ~/.siphonrc de ejemplo
-  siphon --show-config  Muestra la configuracion efectiva
-  siphon --help         Muestra esta ayuda
-  siphon --version      Muestra la versión
+MODO INTERACTIVO
+  siphon                    Pregunta URL y opciones
+  siphon "URL"              Descarga esa URL (pregunta opciones)
+  siphon -y "URL"           Sin preguntas, valores por defecto
 
-Variables de entorno:
-  SIPHON_DEST           Cambia la carpeta de descargas
-                        (por defecto: \$HOME/Downloads)
+OPCIONES
+  --batch ARCHIVO           Descarga todas las URLs del archivo (- = stdin)
+  -y, --yes                 No preguntar; usa configuración/valores por defecto
+  --mode video|audio        Tipo de descarga
+  --quality best|2160|1440|1080|720|480|360|240|180|144
+  --container mp4|mkv       Contenedor de vídeo
+  --subs none|es|es-embed|en|en-embed|both|both-embed
+  --audio-format mp3|wav|m4a
+  --dest DIR                Carpeta de descarga
+  --archive PATH            Archivo de reanudación de listas (auto|off)
+  --no-archive              No usar archivo de reanudación
+  --cookies-from-browser BROWSER
+  --cookies FILE            cookies.txt en formato Netscape
+  --limit-rate RATE         Ej. 5M
+  --extractor-args ARGS     Argumentos extra para yt-dlp
+  --playlist-items RANGE    Solo esos elementos (ej. 1-10,15,20-)
+  --dry-run                 Muestra el comando y no descarga
+  --doctor                  Diagnóstico del sistema
+  --init                    Crea ~/.siphonrc de ejemplo
+  --show-config             Muestra la configuración efectiva
+  --update                  Actualiza siphon
+  -h, --help                Muestra esta ayuda
+  -v, --version             Muestra la versión
 
-Requiere:
-  yt-dlp                brew install yt-dlp
-  ffmpeg                brew install ffmpeg
+VARIABLES
+  SIPHON_DEST               Carpeta de descarga
+  SIPHON_MODE               video|audio
+  SIPHON_QUALITY            best|2160|1440|1080|720|480|360|240|180|144
+  SIPHON_CONTAINER          mp4|mkv
+  SIPHON_SUBS               none|es|es-embed|en|en-embed|both|both-embed
+  SIPHON_AUDIO              mp3|wav|m4a
+  SIPHON_ARCHIVE            auto|off|ruta
+  SIPHON_COOKIES_FROM_BROWSER  safari|chrome|firefox|edge|brave
+  SIPHON_RETRIES            Reintentos por descarga (def. 15)
+  SIPHON_CONCURRENT_FRAGMENTS  Fragmentos en paralelo (def. 4)
+  SIPHON_SLEEP_INTERVAL     Pausa entre elementos de una lista (def. 2)
+  SIPHON_LIMIT_RATE         Límite de velocidad (ej. 5M)
+  SIPHON_THROTTLED_RATE     Umbral de detección de throttling (def. 100K; vacío = off)
+  SIPHON_DEBUG=1            Muestra advertencias y errores completos
+  SIPHON_FORCE=1            Ignora la comprobación de espacio
+  NO_COLOR=1                Desactiva colores
+
+REQUIERE
+  yt-dlp     https://github.com/yt-dlp/yt-dlp
+  ffmpeg     https://ffmpeg.org
+
+  macOS:  brew install yt-dlp ffmpeg
+  Linux:  usa el gestor de paquetes de tu distribución
+
+MÁS INFORMACIÓN
+  $PROJECT_URL
 EOF
 }
 
-main() {
-  clear 2>/dev/null || true
-  printf '
-'
-  printf '  %s%sSiphon%s  %s·  multi-platform downloader%s  %sv%s%s
-' \
+# --------------------------------------------------------------------- banner --
+banner() {
+  printf '\n'
+  printf '  %s%sSiphon%s  %s·  descargador multi-plataforma%s  %sv%s%s\n' \
     "$C_BOLD" "$C_BLUE" "$C_RESET" "$C_GREY" "$C_RESET" "$C_GREY" "$VERSION" "$C_RESET"
   rule
-  check_deps
-
-  while :; do
-    run_one || break
-    clear 2>/dev/null || true
-    printf '
-  %s%sSiphon%s  %sv%s%s
-' \
-      "$C_BOLD" "$C_BLUE" "$C_RESET" "$C_GREY" "$VERSION" "$C_RESET"
-    rule
-  done
-  echo
-  ok "Hasta luego."
 }
 
+# ----------------------------------------------------------------------- main --
+interactive_main() {
+  banner
+  check_deps
+  start_caffeinate
+
+  while :; do
+    local url
+    url=$(ask_url) || break
+    process_url "$url" || true
+    echo
+    rule
+  done
+
+  echo
+  ok "Hasta luego."
+  open_folder "$DEST"
+}
+
+# ---------------------------------------------------------------------- parse --
+need_value() {
+  if [ -z "${2:-}" ]; then
+    err "Falta el valor para $1"
+    exit 2
+  fi
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --batch)
+      need_value "$1" "${2:-}"
+      BATCH_FILE="$2"
+      shift 2
+      ;;
+    -y|--yes) ASSUME_YES=1; shift ;;
+    --mode)
+      need_value "$1" "${2:-}"
+      MODE=$(normalize_mode "$2") || { err "Modo inválido: $2"; exit 2; }
+      shift 2
+      ;;
+    --quality)
+      need_value "$1" "${2:-}"
+      QUALITY=$(normalize_quality "$2") || { err "Calidad inválida: $2"; exit 2; }
+      shift 2
+      ;;
+    --container)
+      need_value "$1" "${2:-}"
+      CONTAINER=$(normalize_container "$2") || { err "Contenedor inválido: $2"; exit 2; }
+      shift 2
+      ;;
+    --subs)
+      need_value "$1" "${2:-}"
+      SUBS=$(normalize_subs "$2") || { err "Subtítulos inválidos: $2"; exit 2; }
+      shift 2
+      ;;
+    --audio-format)
+      need_value "$1" "${2:-}"
+      AUDIO_FMT=$(normalize_audio "$2") || { err "Formato de audio inválido: $2"; exit 2; }
+      MODE="audio"
+      shift 2
+      ;;
+    --dest)
+      need_value "$1" "${2:-}"
+      DEST="$2"
+      shift 2
+      ;;
+    --archive)
+      need_value "$1" "${2:-}"
+      ARCHIVE_OPT="$2"
+      shift 2
+      ;;
+    --no-archive) ARCHIVE_OPT="off"; shift ;;
+    --cookies-from-browser)
+      need_value "$1" "${2:-}"
+      COOKIES_BROWSER="$2"
+      shift 2
+      ;;
+    --cookies)
+      need_value "$1" "${2:-}"
+      COOKIES_FILE="$2"
+      shift 2
+      ;;
+    --limit-rate)
+      need_value "$1" "${2:-}"
+      LIMIT_RATE="$2"
+      shift 2
+      ;;
+    --extractor-args)
+      need_value "$1" "${2:-}"
+      EXTRACTOR_ARGS="$2"
+      shift 2
+      ;;
+    --playlist-items)
+      need_value "$1" "${2:-}"
+      PLAYLIST_ITEMS="$2"
+      shift 2
+      ;;
+    --retries)
+      need_value "$1" "${2:-}"
+      RETRIES="$2"
+      shift 2
+      ;;
+    --concurrent-fragments)
+      need_value "$1" "${2:-}"
+      FRAGMENTS="$2"
+      shift 2
+      ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --doctor) DOCTOR=1; shift ;;
+    --init) INIT=1; shift ;;
+    --show-config) SHOW_CONFIG=1; shift ;;
+    --update) UPDATE=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -v|--version) printf 'siphon %s\n' "$VERSION"; exit 0 ;;
+    --) shift; while [ $# -gt 0 ]; do URLS+=("$1"); shift; done ;;
+    -*) err "Opción no reconocida: $1"; printf 'Prueba: siphon --help\n' >&2; exit 2 ;;
+    *) URLS+=("$1"); shift ;;
+  esac
+done
+
+# ------------------------------------------------------------------- dispatch --
 load_config
 expand_tilde
+DEST="${DEST:-$HOME/Downloads}"
 
-case "${1:-}" in
-  -h|--help)    usage; exit 0 ;;
-  --init)        init_config; exit $? ;;
-  --show-config) show_config; exit 0 ;;
-  -v|--version) printf 'siphon %s\n' "$VERSION"; exit 0 ;;
-  --update)      update_siphon; exit $? ;;
-  --batch)
-    [ -z "${2:-}" ] && { printf "Uso: siphon --batch <archivo>\n" >&2; exit 2; }
-    check_deps; batch_mode "$2"; exit 0 ;;
-  "")           main ;;
-  *)            printf 'siphon: opción no reconocida: %s\n' "$1" >&2
-                printf 'Prueba: siphon --help\n' >&2
-                exit 2 ;;
-esac
+if ! validate_config; then
+  exit 2
+fi
+
+if [ "${INIT:-0}" = "1" ]; then
+  init_config
+  exit $?
+fi
+
+if [ "${SHOW_CONFIG:-0}" = "1" ]; then
+  show_config
+  exit 0
+fi
+
+if [ "${DOCTOR:-0}" = "1" ]; then
+  doctor
+  exit 0
+fi
+
+if [ "${UPDATE:-0}" = "1" ]; then
+  check_deps
+  update_siphon
+  exit $?
+fi
+
+if [ -n "$BATCH_FILE" ] && [ "${#URLS[@]}" -gt 0 ]; then
+  err "No combines --batch con URLs sueltas."
+  exit 2
+fi
+
+if [ -n "$BATCH_FILE" ]; then
+  check_deps
+  start_caffeinate
+  batch_mode "$BATCH_FILE"
+  exit $?
+fi
+
+if [ "${#URLS[@]}" -gt 0 ]; then
+  check_deps
+  start_caffeinate
+  for url in "${URLS[@]}"; do
+    if ! valid_url "$url"; then
+      err "URL no válida: $url"
+      TOTAL_FAILED=$((TOTAL_FAILED + 1))
+      continue
+    fi
+    process_url "$url"
+    if [ "$?" -ne 0 ]; then
+      TOTAL_FAILED=$((TOTAL_FAILED + 1))
+    fi
+  done
+  if [ "${#URLS[@]}" -gt 1 ] || [ "$TOTAL_FAILED" -gt 0 ]; then
+    echo
+    rule
+    kv "Completados" "$TOTAL_OK"
+    kv "Ya existentes" "$TOTAL_SKIPPED"
+    kv "Con error" "$TOTAL_FAILED"
+    rule
+  fi
+  open_folder "$DEST"
+  [ "$TOTAL_FAILED" -eq 0 ] || exit 1
+  exit 0
+fi
+
+interactive_main

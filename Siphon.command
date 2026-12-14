@@ -5,7 +5,7 @@ set -u
 
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]:-}" ]; then
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
-    cd "$SCRIPT_DIR" 2>/dev/null
+    cd "$SCRIPT_DIR" 2>/dev/null || true
 else
     SCRIPT_DIR=""
 fi

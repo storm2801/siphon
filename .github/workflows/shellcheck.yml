@@ -1,4 +1,4 @@
-name: ShellCheck
+name: CI
 
 on:
   push:
@@ -15,5 +15,13 @@ jobs:
       - name: Run ShellCheck
         uses: ludeeus/action-shellcheck@2.0.0
         with:
-          additional_files: "siphon install.sh"
-          severity: error
+          additional_files: "siphon install.sh Siphon.command tests/smoke.sh"
+          severity: warning
+
+  tests:
+    name: Smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax and CLI tests
+        run: bash tests/smoke.sh

@@ -1,58 +1,48 @@
-# Contributing to Siphon
+# Contributing
 
-Thanks for wanting to help. Siphon is a small project and every improvement counts.
+Thanks for helping improve Siphon.
 
-## Ways to contribute
+## Requirements
 
-- **Report bugs** — open an [issue](https://github.com/storm2801/siphon/issues/new?template=bug_report.md)
-- **Suggest features** — open an [issue](https://github.com/storm2801/siphon/issues/new?template=feature_request.md)
-- **Write code** — fork and send a pull request
-- **Improve docs** — README, CHANGELOG, comments in the script
-- **Star the repo** — helps visibility more than you'd think
+- Bash 3.2 or newer (macOS default).
+- `shellcheck`.
+- `yt-dlp` and `ffmpeg` for manual testing.
 
-## Code contributions
+## Local checks
 
-1. Fork the repository
-2. Create a branch: `git checkout -b feat/my-feature`
-3. Make your change
-4. Run `shellcheck siphon` — it must be clean
-5. Test manually (see Testing below)
-6. Commit with a descriptive message (see Commit messages below)
-7. Push to your fork and open a pull request
+Run everything before opening a pull request:
 
-## Style guide
+```bash
+make check
+```
 
-- **Bash 3.2 compatible** — macOS ships 3.2 by default. Do not use `${var^^}`, `mapfile`, or associative arrays.
-- **No new runtime dependencies** without a strong reason. Siphon currently requires only `yt-dlp`, `ffmpeg`, and the tools that ship with macOS.
-- **Run `shellcheck siphon`** before committing. Zero warnings is the target.
-- Follow the existing style: 2-space indentation, functions grouped at the top, lowercase variable names.
-- **Preserve the `SIPHON_*` env var names** — they are documented and used in CI.
+That runs syntax checks, ShellCheck, and the smoke tests.
 
-## Commit messages
+## Style
 
-Use [Conventional Commits](https://www.conventionalcommits.org/):
+- Keep the script compatible with Bash 3.2. Avoid associative arrays, `mapfile`,
+  and other Bash 4+ features.
+- Use arrays for command arguments. Never build a shell command from untrusted
+  values.
+- Quote every expansion unless word splitting is intentional.
+- Keep user-facing messages in Spanish for consistency with the current UI.
+- Keep comments and documentation in English.
+- Do not add a dependency without a fallback or a clear reason.
 
-- `feat: add new feature`
-- `fix: correct bug`
-- `docs: update README`
-- `chore: cleanup`
-- `ci: tweak workflow`
+## Pull requests
 
-Short subject (50 characters or less), imperative mood, no period at the end. Body optional but encouraged for non-trivial changes.
+- One focused change per pull request.
+- Update `CHANGELOG.md` under `[Unreleased]`.
+- Describe how you tested it. Mention the platform and the yt-dlp version.
+- Do not include downloaded media, cookies, or logs containing personal data.
 
-## Testing
+## Testing downloads
 
-There is no automated test suite. Before opening a PR, manually verify:
+Use a short public video and a temporary destination:
 
-1. `./siphon --version` — prints the version
-2. `./siphon --help` — prints usage
-3. `HOME=/tmp/testhome ./siphon --init` — creates `~/.siphonrc` correctly
-4. `SIPHON_MODE=2 ./siphon --show-config` — shows `mode 2`
-5. A basic download from a short public video works end to end
-6. `shellcheck siphon` — no warnings
+```bash
+siphon -y --dest /tmp/siphon-test --quality 360 "https://youtu.be/SHORT_VIDEO"
+```
 
-If your change touches the progress bar, the menu, or `run_download`, test on a long video (5+ minutes) so the bar has time to fill.
-
-## Questions
-
-Open an issue or reach out to [@storm2801](https://github.com/storm2801).
+For playlist logic, a batch file with two short URLs is enough. Avoid large
+downloads in pull request testing.

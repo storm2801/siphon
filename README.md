@@ -4,361 +4,356 @@
 
 **Draw the media you want, clean.**
 
-A terminal downloader for macOS. Paste a link, pick what you want, watch it land.
+A terminal downloader for macOS and Linux. Paste a link, pick what you want, and watch it land.
 
-[![Release](https://img.shields.io/github/v/release/storm2801/siphon?style=flat&label=version)](https://github.com/storm2801/siphon/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-macOS%20%2B%20Linux-lightgrey.svg)](https://www.apple.com/macos/)
+[![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#requirements)
+[![Shell](https://img.shields.io/badge/shell-bash%203.2%2B-4EAA25.svg)](siphon)
 [![CI](https://github.com/storm2801/siphon/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/storm2801/siphon/actions/workflows/shellcheck.yml)
-[![Stars](https://img.shields.io/github/stars/storm2801/siphon?style=flat)](https://github.com/storm2801/siphon/stargazers)
+[![Version](https://img.shields.io/badge/version-3.0.0-4D6BFE.svg)](CHANGELOG.md)
 
-[Quick start](#quick-start) · [Demo](#demo) · [Advanced usage](#advanced-usage) · [Changelog](CHANGELOG.md)
+[Quick start](#quick-start) · [Heavy playlists](#heavy-playlists) · [Options](#options) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ---
 
+## What it does
+
+Siphon is a small, careful frontend for [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org).
+
+- **Multi-platform:** YouTube, Instagram, TikTok, Facebook, X, Reddit, Vimeo, Twitch, SoundCloud, and anything else yt-dlp supports.
+- **Video or audio:** MP4/MKV video, or MP3/WAV/M4A audio.
+- **Real quality detection:** checks the video first, so the menu only lists resolutions that exist.
+- **Subtitles:** download `.srt` files or embed them in the video.
+- **Playlists that survive:** resume after a crash, skip completed items, retry failures, and continue when one video is broken.
+- **No silent overwrites:** existing files are respected.
+- **Logs and diagnostics:** per-run logs, a download history, and `siphon --doctor`.
+
+---
+
 ## Quick start
 
-Pick one. The first is the easiest.
-
-### Option 1 — Double-click (no Terminal)
-
-1. Download **[Siphon.command](https://raw.githubusercontent.com/storm2801/siphon/main/Siphon.command)** to your Downloads folder
-2. Right-click → **Open** (macOS asks once, confirm)
-3. A Terminal window opens, Siphon installs itself, and you're done
-
-You'll be asked for a URL. Paste it. Follow the prompts. Your file is in `~/Downloads`.
-
-> **On Linux:** `.command` files are macOS-only. Use Option 2 (one-line install) or Option 3 (from source).
-
-### Option 2 — One-line install
-
-If you're comfortable with Terminal:
+### macOS — one line
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/storm2801/siphon/main/install.sh | bash
-source ~/.zshrc
+```
+
+Open a new terminal, then run:
+
+```bash
 siphon
 ```
 
-Installs to `~/bin/siphon`, adds it to your `PATH`, done.
+### Linux — install dependencies first
 
-### Option 3 — From source
+```bash
+# Debian / Ubuntu / Mint
+sudo apt update && sudo apt install -y yt-dlp ffmpeg
 
+# Fedora / RHEL
+sudo dnf install -y yt-dlp ffmpeg
+
+# Arch / Manjaro
+sudo pacman -S --noconfirm yt-dlp ffmpeg
+
+# openSUSE
+sudo zypper install -y yt-dlp ffmpeg
 ```
+
+Then install Siphon:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/storm2801/siphon/main/install.sh | bash
+source ~/.bashrc
+siphon
+```
+
+### From source
+
+```bash
 git clone https://github.com/storm2801/siphon.git
 cd siphon
 bash install.sh
-source ~/.zshrc
+source ~/.zshrc   # or ~/.bashrc
 ```
 
-### Requirements
+The installer puts the binary in `~/bin/siphon`, adds `~/bin` to your shell's `PATH`, and verifies the script before installing it.
 
-- **macOS** — Ventura, Sonoma, Sequoia, or any recent release — **or Linux** (Debian/Ubuntu, Fedora, Arch, openSUSE)
-- [**Homebrew**](https://brew.sh/) — the installer uses it for the two dependencies
-- `yt-dlp` and `ffmpeg` — the installer handles them
+### Double-click (macOS)
+
+Download [`Siphon.command`](https://raw.githubusercontent.com/storm2801/siphon/main/Siphon.command), right-click it, choose **Open**, and confirm once. It installs Siphon and opens the interactive downloader.
 
 ---
 
-## Demo
+## Usage
 
-```
-  Siphon  ·  multi-platform downloader  v2.0.5
-  ─────────────────────────────────────────────
+Interactive:
 
-  Pega la URL del vídeo: [Enter = portapapeles]
-    > https://youtu.be/dQw4w9WgXcQ
-
-  /  Obteniendo información…
-
-  ─────────────────────────────────────────────
-  Plataforma    YouTube
-  Título        Artist — Song Title
-  Duración      4m 12s
-  Calidades     2160p · 1440p · 1080p · 720p · 480p
-  ─────────────────────────────────────────────
-
-  ¿Vídeo o audio?
-    1)  Vídeo
-    2)  Audio
-    > 1
-
-  ¿Descargar ahora? [S/n] s
-
-    ▸ Vídeo  Artist — Song Title [dQw4w9WgXcQ].f401.mp4
-      [████████████████████████████████] 100%  ·  12.4 MB/s  ·  ETA 00:00
-    ▸ Audio  Artist — Song Title [dQw4w9WgXcQ].f140.m4a
-      [████████████████░░░░░░░░░░░░░░░░]  48%  ·  8.42 MB/s  ·  ETA 00:47
-    · Combinando pistas…
-
-  ✓  Descarga completada
+```bash
+siphon
 ```
 
+Paste a URL, choose video or audio, quality, and container. Press `q` at the URL prompt to exit. Press Enter with an empty prompt to use the URL in your clipboard.
+
+One URL without prompts:
+
+```bash
+siphon -y --quality 1080 "https://youtu.be/VIDEO_ID"
+```
+
+Audio:
+
+```bash
+siphon --audio-format wav --dest ~/Music "https://youtu.be/VIDEO_ID"
+```
+
+Subtitles:
+
+```bash
+siphon --subs es "https://youtu.be/VIDEO_ID"          # .srt files
+siphon --subs es-embed "https://youtu.be/VIDEO_ID"    # embedded
+```
+
+Dry run — show the exact yt-dlp command, download nothing:
+
+```bash
+siphon --dry-run -y --quality 1080 "URL"
+```
+
+Diagnostics:
+
+```bash
+siphon --doctor
+siphon --show-config
+```
+
 ---
 
-## Supported platforms
+## Heavy playlists
 
-| Platform | Video | Audio | Notes |
-|---|---|---|---|
-| YouTube | ✓ | ✓ | Playlists, subtitles, live |
-| Instagram | ✓ | ✓ | Reels, posts, stories |
-| TikTok | ✓ | ✓ | Watermark-free available |
-| Facebook | ✓ | ✓ | Public videos |
-| X (Twitter) | ✓ | ✓ | Posts and threads |
-| Reddit | ✓ | ✓ | v.redd.it videos |
-| Vimeo | ✓ | ✓ | Public videos |
-| Twitch | ✓ | ✓ | VODs and clips |
-| SoundCloud | — | ✓ | Audio-only platform |
-| Dailymotion | ✓ | ✓ | Public videos |
+Siphon is designed for large jobs: dozens of long videos, slow connections, and videos that fail halfway.
 
-Siphon is a frontend for `yt-dlp`. Anything `yt-dlp` supports, Siphon supports. If it's not in the table, try it anyway — it will probably work.
+Download a playlist URL directly:
 
----
+```bash
+siphon -y --quality 1080 "https://www.youtube.com/playlist?list=PLAYLIST_ID"
+```
 
-## Why Siphon
+Or a file with one URL per line:
 
-Most downloaders are one of three things:
+```bash
+siphon --batch urls.txt -y --quality 1080
+```
 
-- **Browser extensions** that break every other week, inject ads, or track you.
-- **GUI apps** that bundle a whole Electron runtime just to wrap `yt-dlp`.
-- **Raw `yt-dlp` commands** — powerful, but you have to remember `-f "bv*[height<=1080]+ba/b"` every time.
+For a **51-video playlist where each video is 2+ hours**, this is the recommended command:
 
-Siphon is the fourth option: a thin, readable bash wrapper around `yt-dlp` that guides you through the choices with a clean UI and then gets out of the way.
+```bash
+siphon -y --quality 1080 \
+  --cookies-from-browser safari \
+  "https://www.youtube.com/playlist?list=PLAYLIST_ID"
+```
 
----
+Why it is safe to leave running:
 
-## Features
-
-|  |  |
+| Protection | What it does |
 |---|---|
-| -**Multi-platform** | YouTube, Instagram, TikTok, Facebook, X, Reddit, Vimeo, Twitch, SoundCloud, Dailymotion. |
-| **Real quality detection** | Queries the video first and only offers resolutions that actually exist. |
-| **Video or audio** | Full video in MP4/MKV, or just the audio as MP3, WAV, or M4A. |
-| **Subtitles** | Embed them or save as `.srt` sidecars. Spanish, English, or both. |
-| **Playlists** | Paste a playlist URL and download everything with numbered filenames. |
-| **Clean progress bar** | One line per stream, fills smoothly. Speed and ETA included. |
-| **Clipboard** | Press Enter on an empty URL prompt and it pulls from your clipboard. |
-| **Batch mode** | `siphon --batch urls.txt` downloads a whole list. |
-| **Env vars** | Set `SIPHON_MODE`, `SIPHON_QUALITY`, etc. to skip prompts. |
-| **Config file** | `~/.siphonrc` remembers your preferences. |
-| **CI validated** | Every push runs ShellCheck via GitHub Actions. |
+| `--download-archive` | Records completed videos in `$DEST/.siphon-archive.txt`. Re-running skips them. |
+| Resume | `.part` files continue from where they stopped. |
+| Retries | 15 network retries, 15 fragment retries, 5 extractor retries, with backoff. |
+| `--concurrent-fragments 4` | Downloads four fragments in parallel for faster long videos. |
+| `--throttled-rate 100K` | Detects YouTube throttling and re-extracts the stream. |
+| `--ignore-errors` | One broken video does not stop the other 50. |
+| Sleep between items | 2–6 seconds between playlist entries to reduce rate-limit errors. |
+| Disk check | Warns or stops if the estimated size does not fit. |
+| Lock file | Prevents two Siphon downloads from writing the same archive at once. |
+| Per-run log | Full yt-dlp output in `~/.local/state/siphon/runs/`. |
 
+If the download stops for any reason, run the **same command again**. Completed videos are skipped and partial videos continue.
+
+### Cookies (YouTube bot check)
+
+YouTube sometimes asks for sign-in with `Sign in to confirm you're not a bot`. Use cookies from a browser where you are logged in:
+
+```bash
+siphon --cookies-from-browser safari "URL"
+siphon --cookies-from-browser chrome  "URL"
+```
+
+Supported: `safari`, `chrome`, `chromium`, `firefox`, `edge`, `brave`, `opera`, `vivaldi`.
+
+Alternatively, export a Netscape `cookies.txt` and use:
+
+```bash
+siphon --cookies ~/cookies.txt "URL"
+```
+
+### Disk space
+
+A 2-hour 1080p video can be 2–4 GB. A 51-video playlist can easily exceed 100 GB. Siphon estimates the total size before starting and checks free space. If you really want to ignore the check:
+
+```bash
+SIPHON_FORCE=1 siphon --batch urls.txt -y --quality 1080
+```
 
 ---
 
-## Advanced usage
+## Options
 
-Optional. Skip this if you just want to download something.
+```
+siphon [options] [URL...]
+siphon --batch FILE
+siphon --batch - < urls.txt
+```
 
-### Flags
-
-| Flag  | Description  |
+| Option | Description |
 |---|---|
-| -`--help`, `-h` | Show usage |
-| `--version`, `-v` | Show version |
-| `--batch FILE` | Download every URL in FILE (one per line) |
-| `--init` | Create a sample `~/.siphonrc` |
-| `--show-config` | Show the effective configuration |
+| `--batch FILE` | Download every URL in `FILE` (`-` reads stdin). |
+| `-y, --yes` | Do not ask; use config/defaults. |
+| `--mode video\|audio` | Download type. |
+| `--quality best\|2160\|1440\|1080\|720\|480\|360\|240\|180\|144` | Maximum video height. |
+| `--container mp4\|mkv` | Video container. |
+| `--subs none\|es\|es-embed\|en\|en-embed\|both\|both-embed` | Subtitle mode. |
+| `--audio-format mp3\|wav\|m4a` | Audio format (implies audio mode). |
+| `--dest DIR` | Download directory. |
+| `--archive PATH` | Resume archive path, `auto`, or `off`. |
+| `--no-archive` | Disable the resume archive. |
+| `--cookies-from-browser BROWSER` | Read cookies from a browser. |
+| `--cookies FILE` | Read cookies from a Netscape file. |
+| `--limit-rate RATE` | Limit bandwidth, for example `5M`. |
+| `--extractor-args ARGS` | Extra yt-dlp extractor arguments. |
+| `--playlist-items RANGE` | Only those playlist entries, e.g. `1-10,15,20-`. |
+| `--retries N` | Network retries per download. |
+| `--concurrent-fragments N` | Parallel fragments per video. |
+| `--dry-run` | Print the yt-dlp command and exit. |
+| `--doctor` | Check dependencies, paths, space, and logs. |
+| `--init` | Create `~/.siphonrc`. |
+| `--show-config` | Show the effective configuration. |
+| `--update` | Update the installed script from GitHub. |
+| `-h, --help` | Help. |
+| `-v, --version` | Version. |
 
+Environment variables: `SIPHON_DEST`, `SIPHON_MODE`, `SIPHON_QUALITY`, `SIPHON_CONTAINER`, `SIPHON_SUBS`, `SIPHON_AUDIO`, `SIPHON_ARCHIVE`, `SIPHON_COOKIES_FROM_BROWSER`, `SIPHON_COOKIES`, `SIPHON_RETRIES`, `SIPHON_CONCURRENT_FRAGMENTS`, `SIPHON_SLEEP_INTERVAL`, `SIPHON_MAX_SLEEP_INTERVAL`, `SIPHON_LIMIT_RATE`, `SIPHON_THROTTLED_RATE`, `SIPHON_EXTRACTOR_ARGS`, `SIPHON_DEBUG`, `SIPHON_FORCE`, `SIPHON_NO_LOCK`, `NO_COLOR`.
 
-### Batch mode
+---
 
-Download every URL in a text file. One per line. Blank lines and lines starting with `#` are ignored.
+## Configuration
 
-```
-siphon --batch urls.txt
-```
+Create a config file:
 
-Siphon asks format once and applies it to every URL. At the end, you get a summary with any failed URLs listed.
-
-### Configuration file
-
-Persist your preferences in `~/.siphonrc`:
-
-```
+```bash
 siphon --init
 ```
 
-Then uncomment and edit what you want:
+Then edit `~/.siphonrc`:
 
-```
-# ~/.siphonrc
+```ini
 dest=~/Downloads
-mode=1          # 1=video, 2=audio
-quality=1080    # best | 1080 | 720 | 480
-container=1     # 1=mp4, 2=mkv
-subs=1          # 1=none, 2=es embed, 3=es .srt, ... 7
-audio_format=2  # 1=mp3, 2=wav, 3=m4a
+mode=video
+quality=1080
+container=mp4
+subs=es
+archive=auto
+cookies_from_browser=safari
+retries=15
+concurrent_fragments=4
+sleep_interval=2
+max_sleep_interval=6
 ```
 
-Inspect current config with `siphon --show-config`.
+Every key is optional. Command-line flags override the file. Environment variables override the file too.
 
-**Precedence:** env var > `~/.siphonrc` > runtime prompt.
+Show what Siphon will actually use:
 
-### Environment variables
-
-Skip any prompt:
-
-```
-SIPHON_MODE=2 SIPHON_AUDIO=1 siphon
-```
-
-| Variable  | Values  |
-|---|---|
-| -`SIPHON_DEST` | Any writable path |
-| `SIPHON_MODE` | `1` video, `2` audio |
-| `SIPHON_QUALITY` | `best`, `1080`, `720`, `480` |
-| `SIPHON_CONTAINER` | `1` mp4, `2` mkv |
-| `SIPHON_SUBS` | `1`–`7` |
-| `SIPHON_AUDIO` | `1` mp3, `2` wav, `3` m4a |
-
-
-### Self-update
-
-Run `siphon --update` to check for and apply the latest version. Retries on unstable networks.
-
-### Download log
-
-Downloads are logged to `~/.siphon_log` as date | url | path.
-
-### Notifications
-
-On macOS, a system notification appears on completion.
-
-### Existing files
-
-Siphon never overwrites silently. Existing targets are skipped.
-
-### Change the download folder
-
-Default: `$HOME/Downloads`. Override with `SIPHON_DEST`:
-
-```
-SIPHON_DEST=~/Videos siphon
-```
-
-To make it permanent, add to `~/.zshrc`:
-
-```
-export SIPHON_DEST="$HOME/Videos"
+```bash
+siphon --show-config
 ```
 
 ---
 
-## How it works
+## Files
 
-Siphon is a thin bash wrapper around `yt-dlp`. It handles three things:
+| Path | Purpose |
+|---|---|
+| `~/Downloads` | Default downloads. |
+| `$DEST/.siphon-archive.txt` | Completed playlist/batch items for resume. |
+| `~/.siphonrc` | Optional configuration. |
+| `~/.local/state/siphon/runs/` | Full yt-dlp log per run. |
+| `~/.local/state/siphon/downloads.log` | Download history (URL, file, timestamp). |
+| `~/.local/state/siphon/siphon.log` | Program events. |
+| `~/.local/state/siphon/lock/` | Temporary download lock. |
 
-1. **Asks questions** in a friendly way — menus, colored output, confirmations.
-2. **Translates your answers** into `yt-dlp` flags — `-f "bv*[height<=1080]+ba/b"`, `--audio-format mp3`, `--embed-subs`, etc.
-3. **Formats the output** — a clean progress bar instead of raw `yt-dlp` logging.
-
-No dependencies beyond what `yt-dlp` already needs. No Python venv, no Node, no package manager beyond Homebrew.
-
-### Technologies
-
-| Layer  | Tool  | Role  |
-|---|---|---|
-| -Download engine | [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) | Extracts metadata, downloads streams |
-| Media processing | [`ffmpeg`](https://ffmpeg.org/) | Merges streams, converts audio, embeds subtitles |
-| Metadata parsing | `python3` (stdlib only) | Parses `yt-dlp -J` JSON output |
-| UI / logic | `bash` 3.2+ | Menus, progress bar, control flow |
-
+Sensitive files are created with owner-only permissions (`600` for logs, `700` for directories).
 
 ---
 
 ## Troubleshooting
 
-| Symptom  | Fix  |
+| Symptom | Fix |
 |---|---|
-| -`Sign in to confirm you're not a bot` | `yt-dlp --cookies-from-browser safari "URL"` (or `chrome`, `firefox`) |
-| "Format not available" or only 720p | `brew upgrade yt-dlp` |
-| Download stalls mid-way | Re-run `siphon`: `--continue` resumes |
-| `siphon: command not found` | `source ~/.zshrc` or open a fresh terminal |
-| Video imports to DaVinci with no audio | Choose **WAV** in the audio menu |
-| macOS blocks the script | System Settings → Privacy & Security → **Allow anyway** |
+| `Sign in to confirm you're not a bot` | `siphon --cookies-from-browser safari "URL"` (or `chrome`). |
+| `HTTP Error 403` | Update yt-dlp (`yt-dlp -U`) and use browser cookies. |
+| `HTTP Error 429` | Lower concurrency and increase sleep: `SIPHON_CONCURRENT_FRAGMENTS=1 SIPHON_SLEEP_INTERVAL=5 siphon ...` |
+| Download stops at 100% | ffmpeg is merging a long video; wait. A 2-hour video can take minutes to merge. |
+| `Requested format is not available` | Try `--quality 720` or `--quality best`. |
+| Disk full | Free space, lower quality, or use `--dest` on another drive. |
+| Playlist skips a video you deleted | Remove its line from `$DEST/.siphon-archive.txt`, or use `--no-archive`. |
+| Need details | Re-run with `SIPHON_DEBUG=1`. Logs are in `~/.local/state/siphon/runs/`. |
+| Check the install | `siphon --doctor`. |
 
+Update yt-dlp regularly. YouTube changes often; most extraction errors disappear after an update:
 
-For anything else, open an [issue](https://github.com/storm2801/siphon/issues) with the full `yt-dlp` output.
-
----
-
-## Roadmap
-
-- ☑  
-**v1.0** — YouTube support, quality detection, subtitle control
-- ☑  
-**v1.1** — Multi-platform: Instagram, TikTok, Facebook, X, Reddit, Vimeo, Twitch, SoundCloud
-- ☑  
-**v1.2** — Clipboard fallback, ETA and speed in progress bar
-- ☑  
-**v1.3** — Batch mode: `siphon --batch urls.txt`
-- ☑  
-**v1.4** — Env vars, config file, ShellCheck CI
-- ☑  
-**v1.5** — Double-click launcher, one-line installer, community files
-- □  
-**v2.0** — Linux support
-
-See CHANGELOG.md for details.
+```bash
+yt-dlp -U
+```
 
 ---
 
-## FAQ
+## Requirements
 
-**Is this legal?**
-Siphon is a tool, not a service. Download only content you own, content under a free license, or content you have explicit permission to download. See Legal.
+- macOS 11+ or a modern Linux distribution.
+- Bash 3.2 or newer (the default macOS Bash works).
+- `yt-dlp` and `ffmpeg` in `PATH`.
+- `python3` is optional; it improves quality detection. Without it, Siphon falls back to yt-dlp metadata queries.
+- `curl` is needed for installation and `--update`.
 
-**Why does it ask so many questions?**
-Because quality, format, and subtitles depend entirely on the video and what you plan to do with it. Siphon gets you exactly the file you want, not a 4K WebM you'll spend five minutes converting.
-
-**Can I script it?**
-Yes. Use `siphon --batch` for lists, env vars for one-off defaults, or `~/.siphonrc` for persistence.
-
-**Does it work on Linux?**
-Not officially tested, but the code is portable bash and only depends on `yt-dlp` + `ffmpeg`. It will probably work. PRs welcome.
-
-**Why is the UI in Spanish?**
-It's the author's language. A `SIPHON_LANG` environment variable is a reasonable v2 feature.
+Siphon is a wrapper. It does not bypass DRM or access private content. Respect copyright and each platform's terms.
 
 ---
 
-## Contributing
+## Security
 
-Issues and pull requests are welcome. See CONTRIBUTING.md for guidelines.
+- No `eval`, no shell injection from URLs or config values.
+- URL scheme validation (`http`/`https` only).
+- Temporary files live in a private `mktemp -d` directory.
+- Logs and state directories are owner-only.
+- The updater downloads to a temporary file, validates it with `bash -n` and a shebang check, then replaces the binary atomically.
+- The installer validates the downloaded script before installing it.
+- Notification text is escaped before being passed to AppleScript.
+
+To report a security issue, see [SECURITY.md](SECURITY.md).
 
 ---
 
-## Legal
+## Uninstall
 
-Download only content you own, content under a free license, or content you have explicit permission to download. Downloading copyrighted material without authorization violates the platforms' Terms of Service.
+```bash
+bash install.sh --uninstall
+```
 
-This project is a tool, not a service. What you do with it is your responsibility.
+Or manually:
 
----
+```bash
+rm ~/bin/siphon
+```
 
-## Author
-
-Built by **[storm2801](https://github.com/storm2801)** in 2026.
-
-Siphon is MIT-licensed. The original copyright notice and this attribution must remain in any fork or redistribution. See AUTHORS.md and LICENSE.
-
-If you find this useful, [give it a star](https://github.com/storm2801/siphon/stargazers) — it helps others find it.
+Then remove the `# siphon` block from `~/.zshrc` or `~/.bashrc`. Your downloads, logs, and `~/.siphonrc` are not deleted.
 
 ---
 
 ## License
 
-[MIT](LICENSE) © 2026 storm2801
+[MIT](LICENSE) © 2026 [storm2801](https://github.com/storm2801).
 
----
-
-## Credits
-
-- Built on top of [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) and [`ffmpeg`](https://ffmpeg.org/).
-- Terminal UI inspired by the simplicity of `git`, `tig`, and `lazygit`.
-- Progress bar and menu patterns inspired by Unix tools that get out of the way.
-
-**How do I uninstall it?**  
-Remove the binary: rm ~/bin/siphon. Then remove the "# siphon" block from your shell rc file (~/.zshrc on macOS, ~/.bashrc on Linux). Optionally delete ~/.siphonrc and ~/.siphon_log.
+Built on top of [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org).

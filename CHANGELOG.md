@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-13
+
+### Added
+
+- Resilient playlist engine: retries, fragment concurrency, throttling detection,
+  per-item error isolation, and 2–6 second pauses between playlist items.
+- Resume archive (`.siphon-archive.txt`) for playlists and batch jobs.
+- Disk-space estimation and a hard free-space check before large downloads.
+- `--dry-run`, `--doctor`, `--archive`, `--no-archive`, `--retries`,
+  `--concurrent-fragments`, `--cookies`, and `--cookies-from-browser`.
+- Extended `~/.siphonrc` with network, archive, cookie, and notification settings.
+- Per-run logs and a download history under `~/.local/state/siphon`.
+- Download lock to prevent two instances from writing the same archive.
+- Private, owner-only state and log directories.
+- Update and installer validation with `bash -n` and a shebang check.
+- Packaging smoke tests and a `Makefile`.
+- `SECURITY.md` and a rewritten README.
+
+### Fixed
+
+- Unbound `vf` and `af` variables in the duplicate-file check.
+- Playlist downloads stopping on the first failed item.
+- Existing output files being re-downloaded or overwritten.
+- Predictable `/tmp` file names replaced with a private `mktemp -d` directory.
+- AppleScript notification injection through filenames.
+- Duplicate TOTALS and misleading success counts in batch mode.
+- Broken `--update` when the remote file was not a valid script.
+- Installer leaving a partial binary if the download was interrupted.
+- Broken PATH detection in the installer.
+
+### Changed
+
+- Minimum supported version is now documented as Bash 3.2.
+- Batch mode treats playlist URLs as playlists instead of single videos.
+- URL validation rejects non-HTTP schemes and control characters.
+- README restructured around heavy playlists and recovery.
+
 ## [1.6.0] - 2026-11-20
 
 ### Added
