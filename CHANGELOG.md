@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Repository hardening: branch protection on `main`, required CI checks,
+  secret scanning and push protection, Dependabot security updates, and a
+  pinned CI workflow with least-privilege permissions.
+- New `tests/security.sh` offline checks: no tracked secrets, no `eval`,
+  strict mode, and secret-safe `.gitignore`.
+- `.github/CODEOWNERS` and `.github/dependabot.yml` added.
+
 ## [3.2.0] - 2026-12-14
 
 ### Added

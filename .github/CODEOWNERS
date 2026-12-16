@@ -1,0 +1,12 @@
+# Reviewers for the repository.
+# The default owner reviews everything; sensitive paths require the maintainer.
+
+* @storm2801
+
+# Security-sensitive files require the maintainer.
+/.github/ @storm2801
+/SECURITY.md @storm2801
+/install.sh @storm2801
+/Siphon.command @storm2801
+/siphon @storm2801
+/tests/security.sh @storm2801

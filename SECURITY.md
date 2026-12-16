@@ -39,6 +39,19 @@ to the respective upstream project.
 
 ## Design notes
 
+### Repository hardening
+
+- `main` is protected: no force pushes, no branch deletion, and the CI checks
+  (ShellCheck, smoke tests, security checks) must pass.
+- Secret scanning and push protection are enabled, so a committed token or
+  cookie is rejected before it lands.
+- Dependabot tracks GitHub Actions updates and security advisories.
+- CI workflows run with read-only permissions and pin every action to a commit
+  SHA, so a moved tag cannot change what runs.
+- `tests/security.sh` keeps the guarantees above from regressing.
+
+### Code
+
 - URLs must use `http` or `https`; control characters and whitespace are rejected.
 - Configuration is parsed as plain `key=value`; values are never evaluated.
 - Downloads run through an argument array, not a shell string.

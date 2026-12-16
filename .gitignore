@@ -23,3 +23,12 @@
 dist/
 coverage/
 tests/tmp/
+
+# Secrets and credentials — never commit these
+cookies.txt
+*cookie*.txt
+.env
+.env.*
+*.pem
+*.key
+*.p12
